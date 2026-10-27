@@ -34,6 +34,7 @@ def models(request: Request) -> OpenAIServingModels:
 API_SERVER_GC_THRESHOLDS = (50_000, 20, 100)
 
 WORKER_EXTENSION_CLS = {
+    "nccl_m2n": "prime_rl.inference.vllm.worker.m2n.M2NWeightUpdateWorker",
     "nccl": "prime_rl.inference.vllm.worker.nccl.NCCLWeightUpdateWorker",
     "filesystem": "prime_rl.inference.vllm.worker.filesystem.FileSystemWeightUpdateWorker",
     "nixl": "prime_rl.inference.vllm.worker.nixl.NIXLWeightUpdateWorker",
@@ -41,9 +42,9 @@ WORKER_EXTENSION_CLS = {
 
 
 @router.post("/pause")
-async def pause(request: Request):
-    logger.debug("Received /pause request (mode=keep, clear_cache=False)")
-    await engine_client(request).pause_generation(mode="keep", clear_cache=False)
+async def pause(request: Request, clear_cache: bool = False):
+    logger.debug("Received /pause request (mode=keep, clear_cache=%s)", clear_cache)
+    await engine_client(request).pause_generation(mode="keep", clear_cache=clear_cache)
     return {"status": "paused"}
 
 
@@ -57,7 +58,8 @@ async def resume(request: Request):
 async def update_weights(request: Request):
     data = await request.json()
     client = engine_client(request)
-    await client.collective_rpc("update_weights_from_path", args=(data.get("weight_dir"),))
+    kwargs = {"weight_version": data["weight_version"]} if data.get("transport") == "nccl_m2n" else {}
+    await client.collective_rpc("update_weights_from_path", args=(data.get("weight_dir"),), kwargs=kwargs)
     # Label the tokens sampled from now on (``weight_versions`` spans on /inference/v1/generate).
     await client.update_weight_version(str(data["weight_version"]))
     return {"status": "ok"}

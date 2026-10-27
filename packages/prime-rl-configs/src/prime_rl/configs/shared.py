@@ -80,8 +80,16 @@ class NIXLWeightBroadcastConfig(InMemoryWeightBroadcastConfig):
     """Allocate two transfer arenas so inference can replay one weight group while receiving the next."""
 
 
+class M2NWeightBroadcastConfig(InMemoryWeightBroadcastConfig):
+    type: Literal["nccl_m2n"] = "nccl_m2n"
+    port: int = 8001
+    """ModelExpress collective rendezvous gRPC port."""
+    session_id: str = Field(min_length=1)
+    """Unique ID for this run. Use a new ID after restarting workers."""
+
+
 WeightBroadcastConfig: TypeAlias = Annotated[
-    FileSystemWeightBroadcastConfig | NCCLWeightBroadcastConfig | NIXLWeightBroadcastConfig,
+    FileSystemWeightBroadcastConfig | NCCLWeightBroadcastConfig | NIXLWeightBroadcastConfig | M2NWeightBroadcastConfig,
     Field(discriminator="type"),
 ]
 """Weight transfer from trainer to inference. ``rl`` copies its ``[weight_broadcast]`` to the trainer and orchestrator."""

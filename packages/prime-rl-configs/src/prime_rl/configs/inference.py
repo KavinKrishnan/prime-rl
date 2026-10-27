@@ -186,7 +186,7 @@ class VllmConfig(BaseConfig):
 
 
 class WeightBroadcastConfig(BaseConfig):
-    type: Literal["nccl", "filesystem", "nixl"] = "filesystem"
+    type: Literal["nccl", "filesystem", "nixl", "nccl_m2n"] = "filesystem"
     """Weight broadcast transport."""
 
 

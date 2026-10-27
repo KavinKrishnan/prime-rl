@@ -188,25 +188,30 @@ class AdminPlane:
         self,
         weight_dir: Path | None,
         *,
-        transport: Literal["filesystem", "nccl", "nixl"],
+        transport: Literal["filesystem", "nccl", "nixl", "nccl_m2n"],
         step: int = 0,
         on_paused: Callable[[], None] | None = None,
     ) -> None:
         """Update every inference engine through its configured weight transport."""
         weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
 
-        pause_times = await _pause_engines(self.clients, step=step, roles=self.roles)
+        pause_times = await _pause_engines(
+            self.clients, step=step, roles=self.roles, clear_cache=transport == "nccl_m2n"
+        )
+        succeeded = False
         try:
             if on_paused is not None:
                 on_paused()
             transfer_times = await _post_all(
                 self.clients,
                 "/update_weights",
-                json={"weight_dir": weight_dir_posix, "weight_version": step},
+                json={"weight_dir": weight_dir_posix, "weight_version": step, "transport": transport},
                 timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
             )
+            succeeded = True
         finally:
-            resume_times = await _resume_engines(self.clients)
+            if succeeded or transport != "nccl_m2n":
+                resume_times = await _resume_engines(self.clients)
         self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
     async def aclose(self) -> None:
@@ -419,7 +424,7 @@ async def _post_all(admin_clients: list[AsyncClient], path: str, **kwargs) -> li
 
 
 async def _pause_engines(
-    admin_clients: list[AsyncClient], *, step: int, roles: list[str | None] | None = None
+    admin_clients: list[AsyncClient], *, step: int, roles: list[str | None] | None = None, clear_cache: bool = False
 ) -> list[float]:
     """Pause all inference engines, waiting for in-flight requests to drain.
     Returns each engine's pause time.
@@ -435,7 +440,9 @@ async def _pause_engines(
     rest = [client for client, role in zip(admin_clients, roles, strict=True) if role != "prefill"]
     pause_times: list[float] = []
     for clients in (prefill, rest):
-        pause_times += await _post_all(clients, "/pause", params={"mode": "keep", "clear_cache": "false"})
+        pause_times += await _post_all(
+            clients, "/pause", params={"mode": "keep", "clear_cache": str(clear_cache).lower()}
+        )
     logger.debug(f"All inference engines paused in {min(pause_times):.2f}-{max(pause_times):.2f}s")
     return pause_times
 
@@ -507,7 +514,7 @@ async def load_lora_adapter(admin_plane: AdminPlane, lora_name: str, lora_path: 
     await asyncio.gather(*[_load_lora_adapter(client) for client in admin_plane.clients])
 
 
-async def init_nixl_broadcast(
+async def init_model_express_broadcast(
     admin_plane: AdminPlane,
     host: str,
     port: int,
@@ -515,8 +522,10 @@ async def init_nixl_broadcast(
     inference_world_size: int,
     session_id: str,
 ) -> None:
-    """Configure every vLLM worker for NIXL + ModelExpress pulls."""
+    """Configure every vLLM worker for a ModelExpress weight transport."""
     admin_clients = admin_plane.clients
+    if not admin_clients or inference_world_size % len(admin_clients):
+        raise ValueError("Inference workers must divide evenly across admin servers")
     workers_per_server = inference_world_size // len(admin_clients)
 
     async def initialize(admin_client: AsyncClient, rank_offset: int) -> None:

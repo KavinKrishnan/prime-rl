@@ -42,13 +42,14 @@ uv sync --all-extras --all-packages
 {{ pre_run_command }}
 {% endif %}
 export PRL_RUN_ID=${PRL_RUN_ID:-$(python3 -c "import uuid; print(uuid.uuid4().hex)")}
-{% if use_nixl_broadcast %}
+{% if use_modelexpress_broadcast %}
 {% if launch_modelexpress -%}
 export WEIGHT_BROADCAST_HOST="127.0.0.1"
 {% else -%}
 export WEIGHT_BROADCAST_HOST="{{ modelexpress_host }}"
 {% endif -%}
 export MODEL_EXPRESS_PORT={{ modelexpress_port }}
+{% if use_nixl_broadcast %}
 UCX_DIR="$PROJECT_DIR/third_party/ucx"
 if [ ! -x "$UCX_DIR/bin/ucx_info" ]; then
     echo "NIXL requires the UCX build installed by scripts/install_nixl_from_source.sh" >&2
@@ -64,6 +65,7 @@ grep -q "Transport: rc_verbs" <<< "$UCX_TRANSPORTS" || {
     echo "NIXL requires UCX rc_verbs support" >&2
     exit 1
 }
+{% endif %}
 {% if launch_modelexpress %}
 MX_BIN="$PROJECT_DIR/third_party/modelexpress/bin"
 if [ ! -x "$MX_BIN/modelexpress-server" ] || [ ! -x "$MX_BIN/redis-server" ]; then
@@ -125,4 +127,4 @@ timeout 1 bash -c "echo > /dev/tcp/$WEIGHT_BROADCAST_HOST/$MODEL_EXPRESS_PORT" 2
     exit 1
 }
 {% endif %}
-uv run rl @ {{ config_path }}{% if use_nixl_broadcast %} --weight-broadcast.host "$WEIGHT_BROADCAST_HOST"{% endif %}
+uv run rl @ {{ config_path }}{% if use_modelexpress_broadcast %} --weight-broadcast.host "$WEIGHT_BROADCAST_HOST"{% endif %}

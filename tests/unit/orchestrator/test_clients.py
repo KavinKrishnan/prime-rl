@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import pytest
 from verifiers.v1.configs.client import EvalClientConfig
 
 from prime_rl.configs.shared import ClientConfig
@@ -177,3 +178,40 @@ def test_setup_client_preserves_chat_client_defaults():
         base_url="http://worker-a:8000/v1",
         headers={},
     )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_m2n_only_resumes_after_success(failed):
+    import json
+
+    import httpx
+
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        if request.url.path == "/pause":
+            assert request.url.params["clear_cache"] == "true"
+        if request.url.path == "/update_weights":
+            assert json.loads(request.content)["weight_version"] == 17
+            if failed:
+                return httpx.Response(400, json={"error": "incomplete transfer"})
+        return httpx.Response(200, json={})
+
+    async def run():
+        admin = AdminPlane(ClientConfig())
+        await admin.aclose()
+        admin.clients = [httpx.AsyncClient(base_url="http://test", transport=httpx.MockTransport(handle))]
+        try:
+            if failed:
+                with pytest.raises(httpx.HTTPStatusError):
+                    await admin.update_weights(
+                        None, transport="nccl_m2n", step=17, on_paused=lambda: calls.append("ack")
+                    )
+            else:
+                await admin.update_weights(None, transport="nccl_m2n", step=17, on_paused=lambda: calls.append("ack"))
+        finally:
+            await admin.aclose()
+
+    asyncio.run(run())
+    assert calls == ["/pause", "ack", "/update_weights"] + ([] if failed else ["/resume"])

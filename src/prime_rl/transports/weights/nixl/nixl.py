@@ -20,7 +20,7 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from prime_rl.configs.shared import NIXLWeightBroadcastConfig
-from prime_rl.orchestrator.clients import init_nixl_broadcast
+from prime_rl.orchestrator.clients import init_model_express_broadcast
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.world import wait_for_master
@@ -468,7 +468,7 @@ class NIXLWeightReceiver(WeightReceiver):
         )
 
     async def initialize(self) -> None:
-        await init_nixl_broadcast(
+        await init_model_express_broadcast(
             self.admin_plane,
             self.config.host,
             self.config.port,

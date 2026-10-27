@@ -50,6 +50,7 @@ dashboard = "prime_rl.entrypoints.dashboard:main"
 prime_rl = "prime_rl.inference.patches:apply_shared_vllm_patches"
 
 [project.optional-dependencies]
+nccl-m2n = ["nccl-extensions[cu13]>=0.1.0 ; sys_platform == 'linux'"]
 gpu = [
     "torch>=2.13.0 ; sys_platform == 'linux'",
     "torchvision ; sys_platform == 'linux'",
@@ -70,7 +71,7 @@ gpu = [
     "mamba-ssm>=2.3.0 ; sys_platform == 'linux'",
     "nvidia-ml-py>=12.575.51 ; sys_platform == 'linux'",
     "torchao>=0.18.0 ; sys_platform == 'linux'",
-    "modelexpress==0.3.0 ; sys_platform == 'linux'",
+    "modelexpress>=0.8.0 ; sys_platform == 'linux'",
     "nixl-cu13==0.10.1 ; sys_platform == 'linux'",
     # Precompiled FlashInfer kernels for vLLM's flashinfer-python pin. Without them every fresh node
     # downloads the trtllm-gen cubins and JIT-builds its modules into its node-local cache at startup.
@@ -192,22 +193,6 @@ exclude = [
     "deps/prime-envs/environments/tool_use/apex_agents",
 ]
 
-# ModelExpress 0.3.0 publishes protobuf<6 metadata, but its generated proto is
-# compatible with protobuf 6. prime-sandboxes requires protobuf>=6.31.1; keep
-# this capped to the validated protobuf major.
-[[tool.uv.dependency-metadata]]
-name = "modelexpress"
-version = "0.3.0"
-requires-dist = [
-    "grpcio>=1.66.2",
-    "huggingface_hub>=0.20.0",
-    "nixl",
-    "numpy>=1.24.0",
-    "protobuf>=5.27.0,<7.0.0",
-    "pydantic>=2.0.0",
-    "torch>=2.6.0",
-]
-
 # Mirror the upstream Pydantic compatibility correction until the next release.
 [[tool.uv.dependency-metadata]]
 name = "ai-dynamo-runtime"
@@ -273,6 +258,7 @@ flash-mla = false
 deep-select = false
 
 [tool.uv.sources]
+modelexpress = { git = "https://github.com/ai-dynamo/modelexpress", subdirectory = "modelexpress_client/python", rev = "df8bc7c" }
 prime-rl-configs = { path = "packages/prime-rl-configs", editable = true }
 # prime-rl consumes `verifiers.v1` (incl. the built-in harnesses/tasksets); env tasksets
 # live under deps/{verifiers,prime-envs}/environments.

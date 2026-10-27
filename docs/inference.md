@@ -5,6 +5,7 @@ This page covers the inference configuration and the supported features/deployme
 ## Table of Contents
 
 - [Overview](#overview)
+- [Weight updates with NCCL M2N](#weight-updates-with-nccl-m2n)
 - [Single-Node](#single-node)
 - [Multi-Node](#multi-node)
     - [Multi-replica](#multi-replica)
@@ -50,6 +51,58 @@ model = "PrimeIntellect/INTELLECT-3"
 ```
 
 We will now walk through the supported features and deployment shapes in detail, starting with the single-node deployment.
+
+## Weight updates with NCCL M2N
+
+Set `weight_broadcast.type = "nccl_m2n"` to use ModelExpress's NCCL M2N transport.
+It shares NIXL's trainer-to-HF conversion graph and vLLM layerwise replay. The
+trainer publishes its actual DTensor geometry; M2N reconstructs each logical
+weight in a receive buffer, then the shared replay applies vLLM's TP slicing and
+fused-parameter loading.
+
+```toml
+[weight_broadcast]
+type = "nccl_m2n"
+host = "modelexpress-host"
+port = 8001
+session_id = "my-run-unique-id"
+
+[inference.vllm]
+tensor_parallel_size = 2
+```
+
+Install the `gpu`, `kernels`, and `nccl-m2n` extras, and run a ModelExpress server
+matching the pinned client revision. The **loaded** NCCL library must be at least
+2.30.7 and match the CUDA major of the M2N extension. Images can load an older
+system NCCL even when a newer wheel is installed; set `LD_LIBRARY_PATH` before
+launching either side. ModelExpress validates the runtime before joining.
+
+The current adapter supports a single source partition, a one-dimensional FSDP
+mesh with uniform dim-0 shards, replicated tensors, and dense vLLM TP workers.
+Weights travel in BF16, except tensors the model declares must remain FP32.
+Tied parameters have one canonical source and must also be tied in inference.
+Trainer DP replication, CP, PP, EP, inference internal DP/PP/EP, Dynamo, and SFT
+online evals are rejected. Cross-node operation and quantized models require
+separate qualification.
+
+Receive staging currently holds a full wire-format model per inference GPU;
+trainer staging holds a local wire-format shard. Budget this memory in addition
+to vLLM weights and KV cache. This path does not yet use NIXL's sliced receive
+arenas or overlap their reuse.
+
+PrimeRL pauses inference and clears cached KV state before acknowledging the trainer.
+Paused requests recompute their context after resuming with the new weights. Every participant
+uses the offered policy version, and the update returns only after ModelExpress
+records all participants' success. A failed update leaves inference paused;
+restart the workers with a new session ID before retrying. Installation is
+layerwise, so failure can leave a partially updated model. Process supervision
+must terminate workers if a native collective or communicator abort wedges.
+
+`tools/test_m2n.py MODEL_DIR MX_HOST:PORT OUTPUT_DIR --trainers 2 --generators 2`
+runs the FSDP sender and live vLLM worker on disjoint GPUs. It checks deliberately
+corrupted weights, repeated versions, exact parameters against native loading,
+and greedy generated tokens. Run it with `uv run` in the same GPU environment
+as training. `OUTPUT_DIR` must be new.
 
 ## Single-Node
 
