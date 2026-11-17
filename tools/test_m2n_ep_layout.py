@@ -49,8 +49,9 @@ def run_case(comm, rank, ep, dtype, rounds):
         if destination == "replicated":
             dst_mesh, dst_placements, dst_shape = [4, 5, 6, 7], [Replicate()], physical_shape
         elif len(physical_shape) == 3 and layout.shard_dims == (1, 0):
-            dst_mesh, dst_placements = [[4, 5], [6, 7]], [Shard(0), Shard(1)]
-            dst_shape = (physical_shape[0] // 2, physical_shape[1] // 2, physical_shape[2])
+            dst_mesh = torch.arange(4, 8).reshape(ep, 4 // ep).tolist()
+            dst_placements = [Shard(0), Shard(1)]
+            dst_shape = (physical_shape[0] // ep, physical_shape[1] // (4 // ep), physical_shape[2])
         else:
             dst_mesh, dst_placements = [4, 5, 6, 7], [Shard(0)]
             dst_shape = (physical_shape[0] // 4, *physical_shape[1:])
