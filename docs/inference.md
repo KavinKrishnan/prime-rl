@@ -66,6 +66,7 @@ type = "nccl_m2n"
 host = "modelexpress-host"
 port = 8001
 session_id = "my-run-unique-id"
+receive_buffer_bytes = 1073741824 # 1 GiB per inference GPU
 
 [inference.vllm]
 tensor_parallel_size = 2
@@ -85,10 +86,22 @@ Trainer DP replication, CP, PP, EP, inference internal DP/PP/EP, Dynamo, and SFT
 online evals are rejected. Cross-node operation and quantized models require
 separate qualification.
 
-Receive staging currently holds a full wire-format model per inference GPU;
-trainer staging holds a local wire-format shard. Budget this memory in addition
-to vLLM weights and KV cache. This path does not yet use NIXL's sliced receive
-arenas or overlap their reuse.
+Receive staging uses one GPU byte arena sized for the largest logical transfer
+group. Different groups reuse that arena after installation; tensors within a
+group have disjoint, dtype-aligned views. The addresses stay fixed for the session.
+`receive_buffer_bytes` limits the arena (default 1 GiB). A group exceeding the
+budget is rejected before arena allocation. Groups contain one transformer layer
+or the non-layer weights; a reload layer cannot depend on several groups.
+
+The adapter selects serial transfer/install by default and rejects an explicit
+`MX_NCCL_REFIT_PIPELINE_DEPTH` other than 1. Receive completion precedes replay,
+and an event after replay fences the next group's writes. The arena is released
+after the collective session releases its handle and communicators.
+
+The budget excludes native M2N workspace, vLLM reload temporaries, resident model
+weights and KV cache. Trainer staging still holds a local wire-format shard.
+Each receiver still receives complete logical tensors before applying TP slicing;
+the arena bounds residency, not transferred bytes.
 
 PrimeRL pauses inference and clears cached KV state before acknowledging the trainer.
 Paused requests recompute their context after resuming with the new weights. Every participant
@@ -103,6 +116,17 @@ runs the FSDP sender and live vLLM worker on disjoint GPUs. It checks deliberate
 corrupted weights, repeated versions, exact parameters against native loading,
 and greedy generated tokens. Run it with `uv run` in the same GPU environment
 as training. `OUTPUT_DIR` must be new.
+`--receive-buffer-bytes` defaults to 512 MiB in this diagnostic harness. Its
+results include arena size, logical receive size, address stability and PyTorch
+allocator counters. Allocator peaks include reference-load validation and do not
+include every native-library allocation; these are not total refit memory or
+HTTP pause/update/resume timings.
+
+`uv run python -m torch.distributed.run --standalone --nproc-per-node=4
+tools/m2n_source_layout_probe.py OUTPUT_JSON` inspects EP/FSDP ownership with the
+actual trainer partitioner. It reconstructs source tensors as a correctness
+oracle and reports whether the native binding accepts their placements. It does
+not enable EP support or perform a weight transfer.
 
 ## Single-Node
 
