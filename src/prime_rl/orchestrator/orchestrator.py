@@ -1029,14 +1029,10 @@ class Orchestrator:
         self.update_dispatch_gate()
         if self.watcher.update_count:
             # Fast refits can finish between periodic samples. Startup has no watcher duration.
-            await monitors.log(
-                {
-                    "refit/policy_version": float(step),
-                    "refit/http_lifecycle_s": self.admin_plane.update_lifecycle_s,
-                    **self.watcher.gauges(),
-                },
-                step=step,
-            )
+            refit_metrics = {"refit/policy_version": float(step), **self.watcher.gauges()}
+            if self.admin_plane.update_lifecycle_s is not None:
+                refit_metrics["refit/http_lifecycle_s"] = self.admin_plane.update_lifecycle_s
+            await monitors.log(refit_metrics, step=step)
         self.version_advanced.set()
 
     async def stop(self, clean_exit: bool) -> None:

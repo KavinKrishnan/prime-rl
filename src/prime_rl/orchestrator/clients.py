@@ -120,7 +120,7 @@ class AdminPlane:
     # Replaced, never mutated.
     update_times: dict[str, list[float]] = {}
 
-    update_lifecycle_s: float = 0.0
+    update_lifecycle_s: float | None = None
     """Last successful pause-through-resume duration, excluding receiver readiness work."""
 
     def __init__(self, client_config: ClientConfig, roles: list[str | None] | None = None):
