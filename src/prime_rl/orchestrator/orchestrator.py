@@ -1024,9 +1024,12 @@ class Orchestrator:
                 get_logger().info(f"Resuming dispatcher (policy v{self.policy.version})")
             gate.set()
 
-    async def on_policy_update(self, _step: int) -> None:
+    async def on_policy_update(self, step: int) -> None:
         """Refresh policy-dependent state after inference applies new weights."""
         self.update_dispatch_gate()
+        if self.watcher.update_count:
+            # Fast refits can finish between periodic samples. Startup has no watcher duration.
+            await monitors.log({"refit/policy_version": float(step), **self.watcher.gauges()}, step=step)
         self.version_advanced.set()
 
     async def stop(self, clean_exit: bool) -> None:
