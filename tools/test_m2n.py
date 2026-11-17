@@ -131,14 +131,20 @@ def trainer(args):
         state[alias] = state[source]
     model.load_state_dict(state, strict=True)
     del state
+    setup_logger("info")
+    parallel_dims = ParallelDims(dp_replicate=1, dp_shard=args.trainers, cp=1, pp=1, ep=1, world_size=args.trainers)
     if args.optimizer_steps:
+        from prime_rl.configs.trainer import ModelConfig
+        from prime_rl.trainer.model import setup_fsdp
+
         inject_prime_lm_head(model)
-    mesh = init_device_mesh("cuda", (args.trainers,))
-    fully_shard(model, mesh=mesh)
+        setup_fsdp(model, ModelConfig(name=args.model, ep=1, offload="none"), parallel_dims)
+    else:
+        mesh = init_device_mesh("cuda", (args.trainers,))
+        fully_shard(model, mesh=mesh)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1) if args.optimizer_steps else None
     diagnostics = []
     previous_digest = None
-    setup_logger("info")
     sender = M2NWeightSender(
         Path(args.output),
         M2NWeightBroadcastConfig(
@@ -149,7 +155,7 @@ def trainer(args):
             timeout=300,
             receive_buffer_bytes=args.receive_buffer_bytes,
         ),
-        ParallelDims(dp_replicate=1, dp_shard=args.trainers, cp=1, pp=1, ep=1, world_size=args.trainers),
+        parallel_dims,
     )
     for step in range(args.rounds):
         diagnostic = {"step": step, "rank": rank}
@@ -158,8 +164,7 @@ def trainer(args):
             before = parameter.to_local().detach().clone()
             optimizer.zero_grad(set_to_none=True)
             tokens = (torch.arange(16, device="cuda").reshape(1, -1) + 11 + rank + step).long()
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = model(input_ids=tokens, labels=tokens.roll(-1, dims=1), seq_lens=torch.tensor([16]))["loss"] / 16
+            loss = model(input_ids=tokens, labels=tokens.roll(-1, dims=1), seq_lens=torch.tensor([16]))["loss"] / 16
             assert torch.isfinite(loss), loss
             loss.backward()
             optimizer.step()
@@ -257,6 +262,7 @@ def generator(args):
         json.dumps({"control": control, "rounds": results, "optimizer_steps": args.optimizer_steps}, indent=2)
     )
     llm.collective_rpc("close_m2n")
+    llm.llm_engine.engine_core.shutdown(timeout=30)
 
 
 def main():
