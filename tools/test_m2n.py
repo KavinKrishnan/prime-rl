@@ -142,7 +142,7 @@ def trainer(args):
     else:
         mesh = init_device_mesh("cuda", (args.trainers,))
         fully_shard(model, mesh=mesh)
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.1) if args.optimizer_steps else None
+    optimizer = torch.optim.SGD(model.parameters(), lr=args.learning_rate) if args.optimizer_steps else None
     diagnostics = []
     previous_digest = None
     sender = M2NWeightSender(
@@ -171,7 +171,9 @@ def trainer(args):
             after = model.get_parameter(name).to_local().detach()
             change = (after - before).abs().max().item()
             assert change > 0, f"Optimizer did not change {name} on rank {rank}"
-            diagnostic.update(loss=loss.item(), tracked_parameter=name, max_local_change=change)
+            diagnostic.update(
+                loss=loss.item(), learning_rate=args.learning_rate, tracked_parameter=name, max_local_change=change
+            )
         elif step:
             with torch.no_grad():
                 for parameter in model.parameters():
@@ -190,7 +192,7 @@ def trainer(args):
             print("M2N_OPTIMIZER " + json.dumps(diagnostic), flush=True)
         sender.broadcast(model, step)
         diagnostics.append(diagnostic)
-    Path(args.output, f"trainer-{rank}-steps.json").write_text(json.dumps(diagnostics, indent=2))
+        Path(args.output, f"trainer-{rank}-steps.json").write_text(json.dumps(diagnostics, indent=2))
     sender.session.close()
     dist.destroy_process_group()
 
@@ -275,12 +277,15 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--receive-buffer-bytes", type=int, default=512 * 1024**2)
     parser.add_argument("--optimizer-steps", action="store_true")
+    parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--reference-dir", type=Path)
     parser.add_argument("--session", default=uuid4().hex)
     parser.add_argument("--role", choices=["trainer", "generator"])
     args = parser.parse_args()
     if args.optimizer_steps and args.reference_dir is None:
         parser.error("--optimizer-steps requires a fresh --reference-dir shared by local trainer and generator")
+    if not 0 < args.learning_rate < float("inf"):
+        parser.error("--learning-rate must be finite and positive")
     if args.role:
         (trainer if args.role == "trainer" else generator)(args)
         return
@@ -302,7 +307,15 @@ def main():
         args.session,
     ]
     if args.optimizer_steps:
-        common.extend(["--optimizer-steps", "--reference-dir", str(args.reference_dir)])
+        common.extend(
+            [
+                "--optimizer-steps",
+                "--learning-rate",
+                str(args.learning_rate),
+                "--reference-dir",
+                str(args.reference_dir),
+            ]
+        )
     env = dict(
         os.environ,
         PYTHONPATH=str(Path(__file__).parent) + os.pathsep + os.environ.get("PYTHONPATH", ""),
