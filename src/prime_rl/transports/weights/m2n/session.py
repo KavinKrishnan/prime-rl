@@ -26,20 +26,15 @@ class M2NSession:
         engine,
         device,
         timeout: int,
-        trainer_rank_order: tuple[int, ...] | None = None,
     ) -> None:
-        order = tuple(range(geometry.trainer_world_size)) if trainer_rank_order is None else trainer_rank_order
-        if sorted(order) != list(range(geometry.trainer_world_size)):
-            raise ValueError("M2N trainer rank order must be a permutation of trainer ranks")
         require_nccl_m2n()
         self.timeout = timeout
         self.session_id = session_id
         self.channel = grpc.insecure_channel(server_url)
         self.rendezvous = CollectiveRendezvous(self.channel, rpc_timeout_s=min(timeout, 30))
-        trainers = [f"{session_id}:trainer:{i}" for i in order]
+        trainers = [f"{session_id}:trainer:{i}" for i in range(geometry.trainer_world_size)]
         generators = [f"{session_id}:inference:{i}" for i in range(geometry.inference_world_size)]
         slots = trainers if trainer else generators
-        index_in_role = order.index(rank) if trainer else rank
         client_type = RefitClientTrainer if trainer else RefitClientGenerator
         self.client = client_type(
             rendezvous=self.rendezvous,
@@ -47,9 +42,9 @@ class M2NSession:
             trainer_slots=trainers,
             generator_slots=generators,
             source_partition_count=1,
-            slot_id=slots[index_in_role],
-            worker_id=f"{slots[index_in_role]}:{uuid4().hex}",
-            index_in_role=index_in_role,
+            slot_id=slots[rank],
+            worker_id=f"{slots[rank]}:{uuid4().hex}",
+            index_in_role=rank,
             device=device,
             # vLLM TP workers use a non-default stream; native M2N defaults to stream 0.
             streams=[torch.cuda.current_stream(device)],
