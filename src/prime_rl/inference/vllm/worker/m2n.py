@@ -67,7 +67,12 @@ class GeneratorLoader:
         return [t.name for t in self.geometry.tensors]
 
     def local_params(self) -> dict[str, LocalParamSpec]:
-        return {name: LocalParamSpec(base=buffer, pre=self._prepare_receive) for name, buffer in self.buffers.items()}
+        return {
+            tensor.name: LocalParamSpec(
+                base=self.buffers[tensor.name].view(tensor.source.global_shape), pre=self._prepare_receive
+            )
+            for tensor in self.geometry.tensors
+        }
 
     @staticmethod
     def _require_serial_pipeline() -> None:

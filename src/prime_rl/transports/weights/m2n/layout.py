@@ -28,7 +28,7 @@ def source_layout(shape: tuple[int, ...], mesh_shape: tuple[int, ...], placement
     The unsharded trailing dimensions are flattened to keep the transfer view
     within native M2N's three-dimensional tensor limit. No data is reordered.
     """
-    if not shape or any(size <= 0 for size in shape):
+    if any(size <= 0 for size in shape):
         raise ValueError("M2N source dimensions must be positive")
     if not 1 <= len(mesh_shape) <= 2 or any(size <= 0 for size in mesh_shape):
         raise ValueError("M2N requires a positive one- or two-dimensional source mesh")

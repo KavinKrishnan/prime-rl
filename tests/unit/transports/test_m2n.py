@@ -4,6 +4,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from prime_rl.configs.shared import WeightBroadcastConfig
 from prime_rl.transports.weights.m2n.buffers import receive_buffer_layout, receive_buffer_views
+from prime_rl.transports.weights.m2n.layout import SourceLayout
 from prime_rl.transports.weights.m2n.plan import TensorGeometry, TrainerPublisher, TransferGeometry
 
 
@@ -102,7 +103,7 @@ def test_bounded_receive_views_reuse_storage_only_between_groups():
         2,
         3,
         [
-            TensorGeometry(f"layers.{group}.{name}", shape, dtype, 0, f"layer.{group}")
+            TensorGeometry(f"layers.{group}.{name}", shape, dtype, SourceLayout(shape, (2,), (None,)), f"layer.{group}")
             for group in range(3)
             for name, shape, dtype in (("weight", (16, 16), "bfloat16"), ("bias", (3,), "float32"))
         ],
@@ -131,9 +132,41 @@ def test_bounded_receive_views_reuse_storage_only_between_groups():
 
 
 def test_receive_alignment_and_duplicate_names():
-    tensors = [TensorGeometry("a", (1,), "bfloat16", None, "g"), TensorGeometry("b", (), "float32", None, "g")]
+    tensors = [
+        TensorGeometry("a", (1,), "bfloat16", SourceLayout((1,), (1,), (None,)), "g"),
+        TensorGeometry("b", (), "float32", SourceLayout((), (1,), (None,)), "g"),
+    ]
     layout = receive_buffer_layout(TransferGeometry(1, 1, tensors, receive_buffer_bytes=260))
     assert layout.offsets == {"a": 0, "b": 256}
     assert layout.arena_bytes == 260
     with pytest.raises(ValueError, match="Duplicate M2N tensor name"):
         receive_buffer_layout(TransferGeometry(1, 1, [tensors[0], tensors[0]]))
+
+
+def test_factored_metadata_keeps_engine_shape_and_transfer_view_separate():
+    source = SourceLayout((2, 8, 512), (2, 2), (1, 0))
+    tensor = TensorGeometry("layers.0.expert", (16, 16, 32), "bfloat16", source, "layer.0")
+    geometry = TransferGeometry.decode(TransferGeometry(4, 4, [tensor]).encode())
+    parameter = geometry.plan().bulk[0]
+    assert parameter.global_shape == (2, 8, 512)
+    assert parameter.src_mesh.nested() == [[0, 1], [2, 3]]
+    assert [p.dim for p in parameter.src_placements] == [1, 0]
+    assert geometry.tensor_table().groups[0].tensors[0].shape == (16, 16, 32)
+    layout = receive_buffer_layout(geometry)
+    arena = torch.empty(layout.arena_bytes, dtype=torch.uint8)
+    logical = receive_buffer_views(geometry, layout, arena)[tensor.name]
+    physical = logical.view(source.global_shape)
+    expected = torch.arange(logical.numel(), dtype=torch.float32).reshape_as(logical).bfloat16()
+    physical.copy_(expected.view_as(physical))
+    torch.testing.assert_close(logical, expected, rtol=0, atol=0)
+
+
+def test_noncontiguous_source_is_rejected_before_capture():
+    with pytest.raises(ValueError, match="contiguous"):
+        TrainerPublisher(
+            {"weight": torch.empty(4, 8).t()},
+            trainer_world_size=1,
+            inference_world_size=1,
+            rank=0,
+            keep_in_fp32=lambda _: False,
+        )
