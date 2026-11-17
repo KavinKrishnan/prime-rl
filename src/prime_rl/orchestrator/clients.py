@@ -120,6 +120,9 @@ class AdminPlane:
     # Replaced, never mutated.
     update_times: dict[str, list[float]] = {}
 
+    update_lifecycle_s: float = 0.0
+    """Last successful pause-through-resume duration, excluding receiver readiness work."""
+
     def __init__(self, client_config: ClientConfig, roles: list[str | None] | None = None):
         self.clients = setup_admin_clients(client_config)
         self.roles = roles
@@ -195,6 +198,7 @@ class AdminPlane:
         """Update every inference engine through its configured weight transport."""
         weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
 
+        lifecycle_start = time.perf_counter()
         pause_times = await _pause_engines(
             self.clients, step=step, roles=self.roles, clear_cache=transport == "nccl_m2n"
         )
@@ -212,6 +216,7 @@ class AdminPlane:
         finally:
             if succeeded or transport != "nccl_m2n":
                 resume_times = await _resume_engines(self.clients)
+        self.update_lifecycle_s = time.perf_counter() - lifecycle_start
         self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
     async def aclose(self) -> None:
