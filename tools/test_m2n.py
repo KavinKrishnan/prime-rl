@@ -22,6 +22,20 @@ from safetensors import safe_open
 from prime_rl.inference.vllm.worker.m2n import M2NWeightUpdateWorker
 
 
+def native_library_paths() -> list[str]:
+    paths = sorted(
+        {
+            str(Path(line.split()[-1]).resolve())
+            for line in Path("/proc/self/maps").read_text().splitlines()
+            if "libnccl_m2n.so" in line
+        }
+    )
+    expected = os.environ.get("M2N_EXPECT_LIBRARY")
+    if expected is not None:
+        assert paths == [str(Path(expected).resolve())], (paths, expected)
+    return paths
+
+
 def checkpoint_weights(path: str, step: int | None):
     for file in sorted(Path(path).glob("*.safetensors")):
         with safe_open(file, framework="pt", device="cpu") as handle:
@@ -63,6 +77,7 @@ class ProbeM2NWorker(M2NWeightUpdateWorker):
         loader = self.m2n_session.client._loader
         return {
             "rank": self.rank,
+            "native_libraries": native_library_paths(),
             "receive_budget_bytes": loader.geometry.receive_buffer_bytes,
             "receive_arena_bytes": loader.arena.numel(),
             "logical_receive_bytes": loader.buffer_layout.logical_bytes,
@@ -207,6 +222,7 @@ def trainer(args):
             dist.barrier()
             print("M2N_OPTIMIZER " + json.dumps(diagnostic), flush=True)
         sender.broadcast(model, step)
+        diagnostic["native_libraries"] = native_library_paths()
         diagnostics.append(diagnostic)
         Path(args.output, f"trainer-{rank}-steps.json").write_text(json.dumps(diagnostics, indent=2))
     sender.session.close()
