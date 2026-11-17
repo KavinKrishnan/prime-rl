@@ -27,7 +27,7 @@ def checkpoint_weights(path: str, step: int | None):
         with safe_open(file, framework="pt", device="cpu") as handle:
             for name in handle.keys():
                 value = handle.get_tensor(name)
-                yield name, value if step is None else (value.float() + step / 128).bfloat16()
+                yield name, value if step is None else (value.float() + step / 128).to(value.dtype)
 
 
 def save_optimizer_reference(model, directory: Path, rank: int) -> str | None:
@@ -85,10 +85,19 @@ class ProbeM2NWorker(M2NWeightUpdateWorker):
 
     @torch.no_grad()
     def compare_native_load(self, checkpoint: str, step: int | None):
-        before = {name: p.detach().clone() for name, p in self.raw_model.named_parameters()}
-        self.raw_model.load_weights(checkpoint_weights(checkpoint, step))
+        from prime_rl.inference.vllm.worker.weight_transfer import (
+            load_weights_checkpoint_layerwise,
+            update_mla_absorbed_weights,
+        )
+
+        before = {name: p.detach().clone() for name, p in self.raw_model.state_dict().items()}
+        load_weights_checkpoint_layerwise(
+            self.raw_model, checkpoint_weights(checkpoint, step), self.model_runner.model_config, self.vllm_config
+        )
+        update_mla_absorbed_weights(self.raw_model)
         torch.cuda.synchronize()
-        mismatches = [name for name, p in self.raw_model.named_parameters() if not torch.equal(before[name], p)]
+        after = self.raw_model.state_dict()
+        mismatches = [name for name, p in after.items() if not torch.equal(before[name], p)]
         return {
             "rank": self.rank,
             "parameters": len(before),
@@ -96,8 +105,8 @@ class ProbeM2NWorker(M2NWeightUpdateWorker):
             "examples": {
                 name: {
                     "actual": before[name].flatten()[:4].tolist(),
-                    "expected": self.raw_model.get_parameter(name).flatten()[:4].tolist(),
-                    "max_error": float((before[name].float() - self.raw_model.get_parameter(name).float()).abs().max()),
+                    "expected": after[name].flatten()[:4].tolist(),
+                    "max_error": float((before[name].float() - after[name].float()).abs().max()),
                 }
                 for name in mismatches[:2]
             },
@@ -125,20 +134,27 @@ def trainer(args):
     with torch.device("cuda"):
         model = get_custom_causal_lm_cls(config)(config).float()
     state = {name: tensor.float() for name, tensor in checkpoint_weights(args.model, 0)}
+    from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
     from prime_rl.transports.weights.m2n.plan import parameter_aliases
 
+    apply_hf_to_prime(state, model.conversion_chain(config))
     for alias, source in parameter_aliases(model).items():
         state[alias] = state[source]
     model.load_state_dict(state, strict=True)
     del state
     setup_logger("info")
-    parallel_dims = ParallelDims(dp_replicate=1, dp_shard=args.trainers, cp=1, pp=1, ep=1, world_size=args.trainers)
-    if args.optimizer_steps:
+    parallel_dims = ParallelDims(
+        dp_replicate=1, dp_shard=args.trainers, cp=1, pp=1, ep=args.trainer_ep, world_size=args.trainers
+    )
+    if args.optimizer_steps or args.trainer_ep > 1:
         from prime_rl.configs.trainer import ModelConfig
         from prime_rl.trainer.model import setup_fsdp
+        from prime_rl.trainer.moe_runtime import configure_moe_runtime
 
+        model_config = ModelConfig(name=args.model, ep=args.trainer_ep, offload="none")
         inject_prime_lm_head(model)
-        setup_fsdp(model, ModelConfig(name=args.model, ep=1, offload="none"), parallel_dims)
+        configure_moe_runtime(model, model_config, parallel_dims)
+        setup_fsdp(model, model_config, parallel_dims)
     else:
         mesh = init_device_mesh("cuda", (args.trainers,))
         fully_shard(model, mesh=mesh)
@@ -273,6 +289,7 @@ def main():
     parser.add_argument("endpoint")
     parser.add_argument("output")
     parser.add_argument("--trainers", type=int, default=1)
+    parser.add_argument("--trainer-ep", type=int, default=1)
     parser.add_argument("--generators", type=int, default=1)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--receive-buffer-bytes", type=int, default=512 * 1024**2)
@@ -286,6 +303,8 @@ def main():
         parser.error("--optimizer-steps requires a fresh --reference-dir shared by local trainer and generator")
     if not 0 < args.learning_rate < float("inf"):
         parser.error("--learning-rate must be finite and positive")
+    if args.trainer_ep <= 0 or args.trainers % args.trainer_ep:
+        parser.error("--trainer-ep must divide --trainers")
     if args.role:
         (trainer if args.role == "trainer" else generator)(args)
         return
@@ -297,6 +316,8 @@ def main():
         args.output,
         "--trainers",
         str(args.trainers),
+        "--trainer-ep",
+        str(args.trainer_ep),
         "--generators",
         str(args.generators),
         "--rounds",

@@ -20,8 +20,8 @@ from prime_rl.transports.weights.nixl.model_express import ModelExpressSession
 class M2NWeightSender(WeightSender):
     def __init__(self, output_dir: Path, config: M2NWeightBroadcastConfig, parallel_dims: ParallelDims) -> None:
         super().__init__(output_dir, config.timeout)
-        if any(d != 1 for d in (parallel_dims.dp_replicate, parallel_dims.cp, parallel_dims.pp, parallel_dims.ep)):
-            raise ValueError("NCCL M2N currently supports FSDP without DP replication, CP, PP or EP")
+        if any(d != 1 for d in (parallel_dims.dp_replicate, parallel_dims.cp, parallel_dims.pp)):
+            raise ValueError("NCCL M2N currently supports FSDP/EP without DP replication, CP or PP")
         self.config = config
         self.session: M2NSession | None = None
 
