@@ -235,9 +235,10 @@ def generator(args):
     from prime_rl.transports.weights.base import RECEIVER_READY_MARKER, SENDER_READY_MARKER
     from prime_rl.utils.pathing import get_broadcast_dir, get_step_path
 
-    llm = LLM(
+    engine_args = dict(
         model=args.model,
         tensor_parallel_size=args.generators,
+        enable_expert_parallel=args.generator_ep,
         dtype="bfloat16",
         enforce_eager=True,
         skip_tokenizer_init=True,
@@ -246,12 +247,25 @@ def generator(args):
         gpu_memory_utilization=0.3,
         enable_prefix_caching=False,
         worker_extension_cls="test_m2n.ProbeM2NWorker",
+        max_logprobs=-1,
     )
+    llm = LLM(**engine_args)
     prompts = [{"prompt_token_ids": [1, 11, 23, 42]}]
     sampling = SamplingParams(temperature=0, max_tokens=8, detokenize=False)
 
     def generate():
         return [o.outputs[0].token_ids for o in llm.generate(prompts, sampling, use_tqdm=False)]
+
+    def full_logprobs():
+        outputs = llm.generate(
+            prompts, SamplingParams(temperature=0, max_tokens=8, detokenize=False, logprobs=-1), use_tqdm=False
+        )
+        tokens = [output.outputs[0].token_ids for output in outputs]
+        scores = [
+            [[(token, step[token].logprob) for token in sorted(step)] for step in output.outputs[0].logprobs]
+            for output in outputs
+        ]
+        return tokens, scores
 
     reference = generate()
     llm.collective_rpc("corrupt")
@@ -275,6 +289,8 @@ def generator(args):
         llm.collective_rpc("update_weights_from_path", kwargs={"weight_version": step})
         elapsed = time.perf_counter() - start
         actual = generate()
+        if args.fresh_reference and step == args.rounds - 1:
+            before_reload_tokens, before_reload_scores = full_logprobs()
         reference_path, reference_step = (
             (str(args.reference_dir / str(step)), None) if args.optimizer_steps else (args.model, step)
         )
@@ -292,11 +308,38 @@ def generator(args):
             assert [row["arena_address"] for row in memory] == [row["arena_address"] for row in results[0]["memory"]]
         results.append({"step": step, "seconds": elapsed, "workers": comparison, "tokens": actual, "memory": memory})
         print("M2N_PASS " + json.dumps(results[-1]), flush=True)
-    Path(args.output, "results.json").write_text(
-        json.dumps({"control": control, "rounds": results, "optimizer_steps": args.optimizer_steps}, indent=2)
-    )
     llm.collective_rpc("close_m2n")
     llm.llm_engine.engine_core.shutdown(timeout=30)
+    fresh_check = None
+    if args.fresh_reference:
+        fresh_path = args.reference_dir / str(args.rounds - 1)
+        shutil.copyfile(Path(args.model) / "config.json", fresh_path / "config.json")
+        engine_args["model"] = str(fresh_path)
+        llm = LLM(**engine_args)
+        fresh_tokens, fresh_scores = full_logprobs()
+        assert before_reload_tokens == fresh_tokens
+        max_error = 0.0
+        for actual_prompt, expected_prompt in zip(before_reload_scores, fresh_scores, strict=True):
+            for actual_step, expected_step in zip(actual_prompt, expected_prompt, strict=True):
+                assert [x[0] for x in actual_step] == [x[0] for x in expected_step]
+                actual_values = torch.tensor([x[1] for x in actual_step])
+                expected_values = torch.tensor([x[1] for x in expected_step])
+                torch.testing.assert_close(actual_values, expected_values, rtol=0, atol=1e-5)
+                max_error = max(max_error, (actual_values - expected_values).abs().max().item())
+        fresh_check = {"tokens_equal": True, "max_abs_logprob_error": max_error, "logprob_atol": 1e-5}
+        print("M2N_FRESH_ENGINE " + json.dumps(fresh_check), flush=True)
+        llm.llm_engine.engine_core.shutdown(timeout=30)
+    Path(args.output, "results.json").write_text(
+        json.dumps(
+            {
+                "control": control,
+                "rounds": results,
+                "optimizer_steps": args.optimizer_steps,
+                "fresh_engine": fresh_check,
+            },
+            indent=2,
+        )
+    )
 
 
 def main():
@@ -307,6 +350,8 @@ def main():
     parser.add_argument("--trainers", type=int, default=1)
     parser.add_argument("--trainer-ep", type=int, default=1)
     parser.add_argument("--generators", type=int, default=1)
+    parser.add_argument("--generator-ep", action="store_true")
+    parser.add_argument("--fresh-reference", action="store_true")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--receive-buffer-bytes", type=int, default=512 * 1024**2)
     parser.add_argument("--optimizer-steps", action="store_true")
@@ -317,6 +362,8 @@ def main():
     args = parser.parse_args()
     if args.optimizer_steps and args.reference_dir is None:
         parser.error("--optimizer-steps requires a fresh --reference-dir shared by local trainer and generator")
+    if args.fresh_reference and not args.optimizer_steps:
+        parser.error("--fresh-reference requires --optimizer-steps")
     if not 0 < args.learning_rate < float("inf"):
         parser.error("--learning-rate must be finite and positive")
     if args.trainer_ep <= 0 or args.trainers % args.trainer_ep:
@@ -353,6 +400,10 @@ def main():
                 str(args.reference_dir),
             ]
         )
+    if args.generator_ep:
+        common.append("--generator-ep")
+    if args.fresh_reference:
+        common.append("--fresh-reference")
     env = dict(
         os.environ,
         PYTHONPATH=str(Path(__file__).parent) + os.pathsep + os.environ.get("PYTHONPATH", ""),

@@ -131,12 +131,8 @@ class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
             if self._m2n_config != config:
                 raise RuntimeError("Restart inference workers before changing M2N membership")
             return
-        if (
-            self.parallel_config.pipeline_parallel_size != 1
-            or self.parallel_config.enable_expert_parallel
-            or self.parallel_config.data_parallel_size != 1
-        ):
-            raise ValueError("NCCL M2N inference supports tensor parallelism without internal DP, PP or EP")
+        if self.parallel_config.pipeline_parallel_size != 1 or self.parallel_config.data_parallel_size != 1:
+            raise ValueError("NCCL M2N inference supports tensor/expert parallelism without internal DP or PP")
         self.m2n_rank = rank_offset + self.rank
         if not 0 <= self.m2n_rank < inference_world_size:
             raise ValueError("M2N inference rank is outside the configured worker pool")
