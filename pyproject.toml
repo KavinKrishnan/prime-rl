@@ -50,7 +50,11 @@ dashboard = "prime_rl.entrypoints.dashboard:main"
 prime_rl = "prime_rl.inference.patches:apply_shared_vllm_patches"
 
 [project.optional-dependencies]
-nccl-m2n = ["nccl-extensions[cu13]>=0.1.0 ; sys_platform == 'linux'"]
+nccl-m2n = [
+    "nccl-extensions[cu13]==0.1.0 ; sys_platform == 'linux'",
+    "nccl4py[cu13]==0.6.0 ; sys_platform == 'linux'",
+    "nvidia-nccl-cu13==2.30.7 ; sys_platform == 'linux'",
+]
 gpu = [
     "torch>=2.13.0 ; sys_platform == 'linux'",
     "torchvision ; sys_platform == 'linux'",
@@ -156,7 +160,9 @@ override-dependencies = [
     # vLLM 0.32.0 requires this exact CUTLASS DSL version and quack-kernels 0.6.5.
     # Keep this pin aligned with quack-kernels and the flash-attn-4 revision below.
     "nvidia-cutlass-dsl==4.8.0",
-    "torch>=2.13.0",
+    "torch==2.13.0",
+    # M2N requires the newer NCCL runtime; qualify Torch collectives against it too.
+    "nvidia-nccl-cu13==2.30.7 ; sys_platform == 'linux'",
     "openenv-core",
     # TODO: PyPI release of prime-traces with PrimeIntellect-ai/prime#1109 (orjson records) asap.
     "prime-traces @ git+https://github.com/PrimeIntellect-ai/prime@adf8d25c3e34df8e039674fae9e0e4bf9cee27f3#subdirectory=packages/prime-traces",
@@ -228,6 +234,17 @@ certifi = false
 tokenspeed-mla = false
 # vLLM 0.32.0 pins flashinfer-python 0.7.0.post1, published inside the rolling window
 flashinfer-python = false
+# These exact kernel pins are served without upload timestamps by their wheel index.
+flashinfer-cubin = false
+flashinfer-jit-cache = false
+flashinfer-jit-cache-sm80 = false
+flashinfer-jit-cache-sm89 = false
+flashinfer-jit-cache-sm90a = false
+flashinfer-jit-cache-sm100a = false
+flashinfer-jit-cache-sm103a = false
+flashinfer-jit-cache-sm110a = false
+flashinfer-jit-cache-sm120f = false
+flashinfer-jit-cache-sm121a = false
 # vLLM 0.32.0 pins these, published inside the rolling window
 instanttensor = false
 humming-kernels = false
