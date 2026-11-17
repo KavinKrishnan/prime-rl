@@ -1,5 +1,6 @@
 """M2N receives with the same composed vLLM loaders used by NIXL."""
 
+import os
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
@@ -117,6 +118,9 @@ class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
         timeout: int,
         session_id: str = "default",
     ) -> None:
+        # One arena requires serial installation; the MX client otherwise defaults to two groups.
+        os.environ.setdefault("MX_NCCL_REFIT_PIPELINE_DEPTH", "1")
+        GeneratorLoader._require_serial_pipeline()
         config = (host, port, rank_offset, inference_world_size, timeout, session_id)
         if self._m2n_config is not None:
             if self._m2n_config != config:
