@@ -28,6 +28,25 @@ def checkpoint_weights(path: str, step: int):
 
 
 class ProbeM2NWorker(M2NWeightUpdateWorker):
+    def receive_memory(self):
+        loader = self.m2n_session.client._loader
+        return {
+            "rank": self.rank,
+            "receive_budget_bytes": loader.geometry.receive_buffer_bytes,
+            "receive_arena_bytes": loader.arena.numel(),
+            "logical_receive_bytes": loader.buffer_layout.logical_bytes,
+            "arena_address": loader.arena.data_ptr(),
+            "torch_allocated_bytes": torch.cuda.memory_allocated(),
+            "torch_reserved_bytes": torch.cuda.memory_reserved(),
+            "torch_peak_allocated_bytes": torch.cuda.max_memory_allocated(),
+            "torch_peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+        }
+
+    def close_m2n(self):
+        if self.m2n_session is not None:
+            self.m2n_session.close()
+            self.m2n_session = None
+
     @torch.no_grad()
     def corrupt(self):
         for p in self.raw_model.parameters():
@@ -91,6 +110,7 @@ def trainer(args):
             session_id=args.session,
             inference_world_size=args.generators,
             timeout=300,
+            receive_buffer_bytes=args.receive_buffer_bytes,
         ),
         ParallelDims(dp_replicate=1, dp_shard=args.trainers, cp=1, pp=1, ep=1, world_size=args.trainers),
     )
@@ -158,9 +178,14 @@ def generator(args):
             llm.collective_rpc("init_broadcaster", args=(host, int(port), 0, args.generators, 300, args.session))
         # A lost HTTP response may repeat the same version; it must not re-enter NCCL.
         llm.collective_rpc("update_weights_from_path", kwargs={"weight_version": step})
-        results.append({"step": step, "seconds": elapsed, "workers": comparison, "tokens": actual})
+        memory = llm.collective_rpc("receive_memory")
+        assert all(row["receive_arena_bytes"] <= args.receive_buffer_bytes for row in memory), memory
+        if results:
+            assert [row["arena_address"] for row in memory] == [row["arena_address"] for row in results[0]["memory"]]
+        results.append({"step": step, "seconds": elapsed, "workers": comparison, "tokens": actual, "memory": memory})
         print("M2N_PASS " + json.dumps(results[-1]), flush=True)
     Path(args.output, "results.json").write_text(json.dumps({"control": control, "rounds": results}, indent=2))
+    llm.collective_rpc("close_m2n")
 
 
 def main():
@@ -171,6 +196,7 @@ def main():
     parser.add_argument("--trainers", type=int, default=1)
     parser.add_argument("--generators", type=int, default=1)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--receive-buffer-bytes", type=int, default=512 * 1024**2)
     parser.add_argument("--session", default=uuid4().hex)
     parser.add_argument("--role", choices=["trainer", "generator"])
     args = parser.parse_args()
@@ -189,6 +215,8 @@ def main():
         str(args.generators),
         "--rounds",
         str(args.rounds),
+        "--receive-buffer-bytes",
+        str(args.receive_buffer_bytes),
         "--session",
         args.session,
     ]

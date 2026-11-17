@@ -5,11 +5,13 @@ from typing import TYPE_CHECKING
 
 import torch
 from modelexpress.client import MxClient
-from modelexpress_rl.collective import LocalParamSpec
+from modelexpress_rl.collective import LocalParamSpec, envs
+from modelexpress_rl.collective.spi import RefitCtx
 from vllm.config import set_current_vllm_config
 
 from prime_rl.inference.vllm.worker.composed import ComposedWeightUpdateWorker, TensorCopyPlan
 from prime_rl.inference.vllm.worker.weight_transfer import update_mla_absorbed_weights
+from prime_rl.transports.weights.m2n.buffers import receive_buffer_layout, receive_buffer_views
 from prime_rl.transports.weights.m2n.plan import TransferGeometry
 from prime_rl.transports.weights.m2n.session import M2NSession
 from prime_rl.transports.weights.nixl.model_express import ModelExpressSession
@@ -27,11 +29,10 @@ class GeneratorLoader:
         for alias, source in geometry.aliases.items():
             if worker.raw_model.get_parameter(alias) is not worker.raw_model.get_parameter(source):
                 raise ValueError(f"Trainer ties {alias} to {source}, but inference does not")
-        self.buffers = {
-            t.name: torch.empty(t.shape, dtype=getattr(torch, t.dtype), device=worker.device) for t in geometry.tensors
-        }
+        self._require_serial_pipeline()
+        self.buffer_layout = receive_buffer_layout(geometry)
         copies = worker.trace_weight_loads(geometry.tensor_table())
-        unused = set(self.buffers) - {copy.source_name for copy in copies}
+        unused = {tensor.name for tensor in geometry.tensors} - {copy.source_name for copy in copies}
         if unused:
             raise ValueError(f"vLLM weight loading did not consume trainer tensors: {sorted(unused)}")
         group_for = {name: i for i, group in enumerate(geometry.groups()) for name in group}
@@ -42,6 +43,10 @@ class GeneratorLoader:
             group = group_for[copy.source_name]
             if layer in reload_layers and layer_groups.setdefault(layer, group) != group:
                 raise ValueError("A vLLM reload layer cannot span multiple M2N transfer groups")
+        self.stream = torch.cuda.current_stream(worker.device)
+        self._installed = torch.cuda.Event()
+        self.arena = torch.empty(self.buffer_layout.arena_bytes, dtype=torch.uint8, device=worker.device)
+        self.buffers = receive_buffer_views(geometry, self.buffer_layout, self.arena)
         self.layers = []
         for group in range(len(geometry.groups())):
             regular, persistent = defaultdict(list), defaultdict(list)
@@ -61,15 +66,28 @@ class GeneratorLoader:
         return [t.name for t in self.geometry.tensors]
 
     def local_params(self) -> dict[str, LocalParamSpec]:
-        return {name: LocalParamSpec(base=buffer) for name, buffer in self.buffers.items()}
+        return {name: LocalParamSpec(base=buffer, pre=self._prepare_receive) for name, buffer in self.buffers.items()}
+
+    @staticmethod
+    def _require_serial_pipeline() -> None:
+        if envs.MX_NCCL_REFIT_PIPELINE_DEPTH != 1:
+            raise ValueError("The bounded M2N receive arena requires MX_NCCL_REFIT_PIPELINE_DEPTH=1")
+
+    def _prepare_receive(self, buffer: torch.Tensor) -> RefitCtx:
+        # A completed transfer is not enough: replay may still be reading the previous group.
+        torch.cuda.current_stream(self.worker.device).wait_event(self._installed)
+        return RefitCtx(buf=buffer)
 
     def start_new_round(self, version: str) -> None:
         from vllm.model_executor.model_loader.reload.layerwise import initialize_layerwise_reload
 
+        self._require_serial_pipeline()
         initialize_layerwise_reload(self.worker.raw_model)
 
     def install(self, layer_group_id: int) -> None:
-        self.worker.replay_layers(self.layers[layer_group_id])
+        with torch.cuda.stream(self.stream):
+            self.worker.replay_layers(self.layers[layer_group_id])
+            self._installed.record(self.stream)
 
     def finish(self) -> None:
         from vllm.model_executor.model_loader.reload.layerwise import finalize_layerwise_reload
@@ -81,6 +99,7 @@ class GeneratorLoader:
     def cleanup(self) -> None:
         self.layers.clear()
         self.buffers.clear()
+        self.arena = None
 
 
 class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):

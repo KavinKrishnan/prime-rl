@@ -36,6 +36,7 @@ class M2NWeightSender(WeightSender):
                 rank=self.world.rank,
                 keep_in_fp32=model.keep_in_fp32_for_weight_transfer,
                 aliases=parameter_aliases(model),
+                receive_buffer_bytes=self.config.receive_buffer_bytes,
             )
             if self.world.is_master:
                 discovery = ModelExpressSession(

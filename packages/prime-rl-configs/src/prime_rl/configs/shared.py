@@ -86,6 +86,11 @@ class M2NWeightBroadcastConfig(InMemoryWeightBroadcastConfig):
     """ModelExpress collective rendezvous gRPC port."""
     session_id: str = Field(min_length=1)
     """Unique ID for this run. Use a new ID after restarting workers."""
+    receive_buffer_bytes: int = Field(1024**3, gt=0)
+    """Maximum receive arena per inference GPU. Excludes native workspace and loader temporaries.
+
+    Each logical group must fit; MX_NCCL_REFIT_PIPELINE_DEPTH must be 1.
+    """
 
 
 WeightBroadcastConfig: TypeAlias = Annotated[

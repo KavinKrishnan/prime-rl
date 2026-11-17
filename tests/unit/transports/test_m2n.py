@@ -3,7 +3,8 @@ import torch
 from pydantic import TypeAdapter, ValidationError
 
 from prime_rl.configs.shared import WeightBroadcastConfig
-from prime_rl.transports.weights.m2n.plan import TrainerPublisher, TransferGeometry
+from prime_rl.transports.weights.m2n.buffers import receive_buffer_layout, receive_buffer_views
+from prime_rl.transports.weights.m2n.plan import TensorGeometry, TrainerPublisher, TransferGeometry
 
 
 def test_m2n_requires_explicit_run_identity():
@@ -13,6 +14,9 @@ def test_m2n_requires_explicit_run_identity():
     config = adapter.validate_python({"type": "nccl_m2n", "session_id": "run-17", "inference_world_size": 2})
     assert config.type == "nccl_m2n"
     assert config.inference_world_size == 2
+    assert config.receive_buffer_bytes == 1024**3
+    with pytest.raises(ValidationError):
+        adapter.validate_python({"type": "nccl_m2n", "session_id": "run-17", "receive_buffer_bytes": 0})
 
 
 def test_geometry_and_staging_preserve_precision_and_source_values():
@@ -91,3 +95,45 @@ def test_tied_parameters_have_one_canonical_transfer():
     )
     assert publisher.parameter_names() == ["embed.weight"]
     assert TransferGeometry.decode(publisher.geometry.encode()).aliases == aliases
+
+
+def test_bounded_receive_views_reuse_storage_only_between_groups():
+    geometry = TransferGeometry(
+        2,
+        3,
+        [
+            TensorGeometry(f"layers.{group}.{name}", shape, dtype, 0, f"layer.{group}")
+            for group in range(3)
+            for name, shape, dtype in (("weight", (16, 16), "bfloat16"), ("bias", (3,), "float32"))
+        ],
+        receive_buffer_bytes=524,
+    )
+    layout = receive_buffer_layout(geometry)
+    assert layout.logical_bytes == 3 * 524 > geometry.receive_buffer_bytes
+    assert layout.group_bytes == (524, 524, 524)
+    assert layout.arena_bytes == 524
+    arena = torch.empty(layout.arena_bytes, dtype=torch.uint8)
+    buffers = receive_buffer_views(geometry, layout, arena)
+    assert buffers["layers.0.weight"].data_ptr() == buffers["layers.2.weight"].data_ptr()
+    assert buffers["layers.0.bias"].data_ptr() - arena.data_ptr() == 512
+    for version in range(3):
+        for group in geometry.groups():
+            expected = {}
+            for name in group:
+                buffer = buffers[name]
+                expected[name] = torch.full_like(buffer, 1.000001 if buffer.dtype == torch.float32 else version + 1)
+                buffer.copy_(expected[name])
+            for name in group:
+                torch.testing.assert_close(buffers[name], expected[name], rtol=0, atol=0)
+    too_small = TransferGeometry(2, 3, geometry.tensors, receive_buffer_bytes=523)
+    with pytest.raises(ValueError, match="exceeding receive_buffer_bytes=523"):
+        receive_buffer_layout(too_small)
+
+
+def test_receive_alignment_and_duplicate_names():
+    tensors = [TensorGeometry("a", (1,), "bfloat16", None, "g"), TensorGeometry("b", (), "float32", None, "g")]
+    layout = receive_buffer_layout(TransferGeometry(1, 1, tensors, receive_buffer_bytes=260))
+    assert layout.offsets == {"a": 0, "b": 256}
+    assert layout.arena_bytes == 260
+    with pytest.raises(ValueError, match="Duplicate M2N tensor name"):
+        receive_buffer_layout(TransferGeometry(1, 1, [tensors[0], tensors[0]]))

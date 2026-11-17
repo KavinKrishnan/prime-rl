@@ -25,6 +25,7 @@ class TransferGeometry(msgspec.Struct, frozen=True):
     inference_world_size: int
     tensors: list[TensorGeometry]
     aliases: dict[str, str] = msgspec.field(default_factory=dict)
+    receive_buffer_bytes: int = 1024**3
 
     def encode(self) -> bytes:
         return msgspec.msgpack.encode(self)
@@ -110,6 +111,7 @@ class TrainerPublisher:
         rank: int,
         keep_in_fp32: Callable[[str], bool],
         aliases: dict[str, str] | None = None,
+        receive_buffer_bytes: int = 1024**3,
     ) -> None:
         import re
 
@@ -130,7 +132,9 @@ class TrainerPublisher:
             self._specs[name] = LocalParamSpec(base=local, pre=self._stage(staging))
         if not tensors:
             raise ValueError("M2N requires at least one floating-point weight")
-        self.geometry = TransferGeometry(trainer_world_size, inference_world_size, tensors, aliases)
+        self.geometry = TransferGeometry(
+            trainer_world_size, inference_world_size, tensors, aliases, receive_buffer_bytes
+        )
 
     @staticmethod
     def _stage(staging: torch.Tensor):
