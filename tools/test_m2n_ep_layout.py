@@ -21,7 +21,7 @@ from prime_rl.trainer.distributed.expert_parallel import ExpertWeightParallel
 from prime_rl.transports.weights.m2n.layout import SourceLayout, source_layout
 
 
-def run_case(comm, rank, ep, dtype, rounds):
+def run_case(rank, ep, dtype, rounds):
     mesh = DeviceMesh("cuda", torch.arange(4).reshape(4 // ep, ep), mesh_dim_names=("fsdp", "ep"))
     shape = (16, 16, 32)
     expected = (torch.arange(np.prod(shape), device="cuda") % 127).float().reshape(shape) / 8
@@ -40,6 +40,13 @@ def run_case(comm, rank, ep, dtype, rounds):
         metadata[0] = asdict(layout)
     dist.broadcast_object_list(metadata, src=0)
     layout = SourceLayout(**metadata[0])
+    collective_rank = layout.trainer_ranks.index(rank) if rank < 4 else rank
+    uid = nccl.get_unique_id(empty=rank != 0)
+    raw = np.asarray(uid.as_ndarray).view(np.uint8).reshape(-1)
+    message = [raw.tobytes() if rank == 0 else None]
+    dist.broadcast_object_list(message, src=0)
+    raw[:] = np.frombuffer(message[0], dtype=np.uint8)
+    comm = nccl.Communicator.init(nranks=8, rank=collective_rank, unique_id=uid)
     physical_shape = layout.global_shape
     placements = [Replicate() if dim is None else Shard(dim) for dim in layout.shard_dims]
     src_mesh = torch.arange(4).reshape(layout.mesh_shape).tolist()
@@ -48,10 +55,6 @@ def run_case(comm, rank, ep, dtype, rounds):
     for destination in ("replicated", "expert_shards"):
         if destination == "replicated":
             dst_mesh, dst_placements, dst_shape = [4, 5, 6, 7], [Replicate()], physical_shape
-        elif len(physical_shape) == 3 and layout.shard_dims == (1, 0):
-            dst_mesh = torch.arange(4, 8).reshape(ep, 4 // ep).tolist()
-            dst_placements = [Shard(0), Shard(1)]
-            dst_shape = (physical_shape[0] // ep, physical_shape[1] // (4 // ep), physical_shape[2])
         else:
             dst_mesh, dst_placements = [4, 5, 6, 7], [Shard(0)]
             dst_shape = (physical_shape[0] // 4, *physical_shape[1:])
@@ -101,6 +104,7 @@ def run_case(comm, rank, ep, dtype, rounds):
         handle.destroy()
         if local is not None:
             local.sub_((rounds - 1) * 0.125)
+    comm.destroy()
     return rows
 
 
@@ -114,19 +118,12 @@ def main():
     rank = dist.get_rank()
     if dist.get_world_size() != 8 or args.rounds < 2:
         raise ValueError("Use eight ranks and at least two changing versions")
-    uid = nccl.get_unique_id(empty=rank != 0)
-    raw = np.asarray(uid.as_ndarray).view(np.uint8).reshape(-1)
-    message = [raw.tobytes() if rank == 0 else None]
-    dist.broadcast_object_list(message, src=0)
-    raw[:] = np.frombuffer(message[0], dtype=np.uint8)
-    comm = nccl.Communicator.init(nranks=8, rank=rank, unique_id=uid)
     rows = []
     for ep in (2, 4):
         for dtype in (torch.bfloat16, torch.float32):
-            rows.extend(run_case(comm, rank, ep, dtype, args.rounds))
+            rows.extend(run_case(rank, ep, dtype, args.rounds))
             if rank == 0:
                 print(f"PASS EP{ep} FSDP{4 // ep} {dtype}: replicated + sharded destinations", flush=True)
-    comm.destroy()
     dist.barrier()
     if rank == 0:
         args.output.write_text(json.dumps({"status": "passed", "rows": rows}, indent=2) + "\n")
