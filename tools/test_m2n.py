@@ -5,8 +5,10 @@ required; the launcher confines trainer and inference to disjoint local GPUs.
 """
 
 import argparse
+import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,11 +22,40 @@ from safetensors import safe_open
 from prime_rl.inference.vllm.worker.m2n import M2NWeightUpdateWorker
 
 
-def checkpoint_weights(path: str, step: int):
+def checkpoint_weights(path: str, step: int | None):
     for file in sorted(Path(path).glob("*.safetensors")):
         with safe_open(file, framework="pt", device="cpu") as handle:
             for name in handle.keys():
-                yield name, (handle.get_tensor(name).float() + step / 128).bfloat16()
+                value = handle.get_tensor(name)
+                yield name, value if step is None else (value.float() + step / 128).bfloat16()
+
+
+def save_optimizer_reference(model, directory: Path, rank: int) -> str | None:
+    """Build the oracle from current state, independently of the publisher's cached tensors."""
+    from safetensors.torch import save_file
+    from torch.distributed.tensor import DTensor
+
+    from prime_rl.trainer.models.conversion_ops import apply_prime_to_hf
+    from prime_rl.transports.weights.m2n.plan import parameter_aliases
+
+    aliases = parameter_aliases(model)
+    state = {}
+    for name, value in sorted(model.state_dict().items()):
+        if name in aliases or not value.is_floating_point():
+            continue
+        full = value.full_tensor() if isinstance(value, DTensor) else value
+        if rank == 0:
+            dtype = torch.float32 if model.keep_in_fp32_for_weight_transfer(name) else torch.bfloat16
+            state[name] = full.to(dtype=dtype, device="cpu").contiguous()
+        del full
+    if rank != 0:
+        return None
+    apply_prime_to_hf(state, model.conversion_chain(model.config))
+    directory.mkdir(parents=True)
+    path = directory / "model.safetensors"
+    save_file(state, path)
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 class ProbeM2NWorker(M2NWeightUpdateWorker):
@@ -53,7 +84,7 @@ class ProbeM2NWorker(M2NWeightUpdateWorker):
             p.zero_()
 
     @torch.no_grad()
-    def compare_native_load(self, checkpoint: str, step: int):
+    def compare_native_load(self, checkpoint: str, step: int | None):
         before = {name: p.detach().clone() for name, p in self.raw_model.named_parameters()}
         self.raw_model.load_weights(checkpoint_weights(checkpoint, step))
         torch.cuda.synchronize()
@@ -81,6 +112,7 @@ def trainer(args):
 
     from prime_rl.configs.shared import M2NWeightBroadcastConfig
     from prime_rl.trainer.models import get_custom_causal_lm_cls
+    from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
     from prime_rl.trainer.parallel_dims import ParallelDims
     from prime_rl.transports.weights.m2n.transport import M2NWeightSender
     from prime_rl.utils.logger import setup_logger
@@ -99,8 +131,13 @@ def trainer(args):
         state[alias] = state[source]
     model.load_state_dict(state, strict=True)
     del state
+    if args.optimizer_steps:
+        inject_prime_lm_head(model)
     mesh = init_device_mesh("cuda", (args.trainers,))
     fully_shard(model, mesh=mesh)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1) if args.optimizer_steps else None
+    diagnostics = []
+    previous_digest = None
     setup_logger("info")
     sender = M2NWeightSender(
         Path(args.output),
@@ -115,11 +152,40 @@ def trainer(args):
         ParallelDims(dp_replicate=1, dp_shard=args.trainers, cp=1, pp=1, ep=1, world_size=args.trainers),
     )
     for step in range(args.rounds):
-        if step:
+        diagnostic = {"step": step, "rank": rank}
+        if step and optimizer is not None:
+            name, parameter = next((name, p) for name, p in model.named_parameters() if p.ndim == 1)
+            before = parameter.to_local().detach().clone()
+            optimizer.zero_grad(set_to_none=True)
+            tokens = (torch.arange(16, device="cuda").reshape(1, -1) + 11 + rank + step).long()
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = model(input_ids=tokens, labels=tokens.roll(-1, dims=1), seq_lens=torch.tensor([16]))["loss"] / 16
+            assert torch.isfinite(loss), loss
+            loss.backward()
+            optimizer.step()
+            after = model.get_parameter(name).to_local().detach()
+            change = (after - before).abs().max().item()
+            assert change > 0, f"Optimizer did not change {name} on rank {rank}"
+            diagnostic.update(loss=loss.item(), tracked_parameter=name, max_local_change=change)
+        elif step:
             with torch.no_grad():
                 for parameter in model.parameters():
                     parameter.to_local().add_(1 / 128)
+        if args.optimizer_steps:
+            if rank == 0 and step >= 2:
+                # The receiver acknowledged step-1 only after checking step-2's reference.
+                shutil.rmtree(args.reference_dir / str(step - 2))
+            reference = args.reference_dir / str(step)
+            digest = save_optimizer_reference(model, reference, rank)
+            if rank == 0:
+                assert digest != previous_digest, "Optimizer did not change the wire-format reference"
+                previous_digest = digest
+                diagnostic["reference_sha256"] = digest
+            dist.barrier()
+            print("M2N_OPTIMIZER " + json.dumps(diagnostic), flush=True)
         sender.broadcast(model, step)
+        diagnostics.append(diagnostic)
+    Path(args.output, f"trainer-{rank}-steps.json").write_text(json.dumps(diagnostics, indent=2))
     sender.session.close()
     dist.destroy_process_group()
 
@@ -170,7 +236,10 @@ def generator(args):
         llm.collective_rpc("update_weights_from_path", kwargs={"weight_version": step})
         elapsed = time.perf_counter() - start
         actual = generate()
-        comparison = llm.collective_rpc("compare_native_load", args=(args.model, step))
+        reference_path, reference_step = (
+            (str(args.reference_dir / str(step)), None) if args.optimizer_steps else (args.model, step)
+        )
+        comparison = llm.collective_rpc("compare_native_load", args=(reference_path, reference_step))
         assert all(not result["mismatches"] for result in comparison), comparison
         assert actual == generate(), "M2N and native loading generated different tokens"
         if step == 0:
@@ -184,7 +253,9 @@ def generator(args):
             assert [row["arena_address"] for row in memory] == [row["arena_address"] for row in results[0]["memory"]]
         results.append({"step": step, "seconds": elapsed, "workers": comparison, "tokens": actual, "memory": memory})
         print("M2N_PASS " + json.dumps(results[-1]), flush=True)
-    Path(args.output, "results.json").write_text(json.dumps({"control": control, "rounds": results}, indent=2))
+    Path(args.output, "results.json").write_text(
+        json.dumps({"control": control, "rounds": results, "optimizer_steps": args.optimizer_steps}, indent=2)
+    )
     llm.collective_rpc("close_m2n")
 
 
@@ -197,9 +268,13 @@ def main():
     parser.add_argument("--generators", type=int, default=1)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--receive-buffer-bytes", type=int, default=512 * 1024**2)
+    parser.add_argument("--optimizer-steps", action="store_true")
+    parser.add_argument("--reference-dir", type=Path)
     parser.add_argument("--session", default=uuid4().hex)
     parser.add_argument("--role", choices=["trainer", "generator"])
     args = parser.parse_args()
+    if args.optimizer_steps and args.reference_dir is None:
+        parser.error("--optimizer-steps requires a fresh --reference-dir shared by local trainer and generator")
     if args.role:
         (trainer if args.role == "trainer" else generator)(args)
         return
@@ -220,6 +295,8 @@ def main():
         "--session",
         args.session,
     ]
+    if args.optimizer_steps:
+        common.extend(["--optimizer-steps", "--reference-dir", str(args.reference_dir)])
     env = dict(
         os.environ,
         PYTHONPATH=str(Path(__file__).parent) + os.pathsep + os.environ.get("PYTHONPATH", ""),
