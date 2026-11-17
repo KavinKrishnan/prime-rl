@@ -18,7 +18,7 @@ from torch.distributed.tensor.parallel import parallelize_module
 from torch.distributed.tensor.placement_types import _StridedShard
 
 from prime_rl.trainer.distributed.expert_parallel import ExpertWeightParallel
-from prime_rl.transports.weights.m2n.layout import SourceLayout
+from prime_rl.transports.weights.m2n.layout import TensorLayout
 from prime_rl.transports.weights.m2n.plan import TensorGeometry, TransferGeometry
 from prime_rl.transports.weights.m2n.session import M2NSession
 
@@ -107,8 +107,8 @@ def main():
         4,
         4,
         [
-            TensorGeometry("dense", shape, "float32", SourceLayout(shape, (4,), (0,)), "dense"),
-            TensorGeometry("expert", shape, "bfloat16", SourceLayout((2, 8, 512), (2, 2), (1, 0)), "expert"),
+            TensorGeometry("dense", shape, "float32", TensorLayout(shape, (4,), (0,)), "dense"),
+            TensorGeometry("expert", shape, "bfloat16", TensorLayout((2, 8, 512), (2, 2), (1, 0)), "expert"),
         ],
     )
     session = M2NSession(

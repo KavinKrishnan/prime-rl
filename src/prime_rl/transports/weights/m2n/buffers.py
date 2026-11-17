@@ -12,7 +12,7 @@ from prime_rl.transports.weights.m2n.plan import TransferGeometry
 class ReceiveBufferLayout:
     offsets: dict[str, int]
     group_bytes: tuple[int, ...]
-    logical_bytes: int
+    logical_bytes: int  # Per receiver, summed across groups, excluding alignment padding.
 
     @property
     def arena_bytes(self) -> int:
@@ -32,7 +32,7 @@ def receive_buffer_layout(geometry: TransferGeometry) -> ReceiveBufferLayout:
         if any(size <= 0 for size in tensor.shape):
             raise ValueError(f"M2N receive tensor {tensor.name} must have positive dimensions")
         itemsize = torch.empty((), dtype=getattr(torch, tensor.dtype), device="meta").element_size()
-        nbytes = prod(tensor.shape) * itemsize
+        nbytes = prod(geometry.receive_shape(tensor)) * itemsize
         # CUDA allocations are aligned; align each view as well, including mixed wire dtypes.
         offset = (group_bytes.get(tensor.group, 0) + 255) // 256 * 256
         end = offset + nbytes
@@ -60,6 +60,8 @@ def receive_buffer_views(
         dtype = getattr(torch, tensor.dtype)
         itemsize = torch.empty((), dtype=dtype, device="meta").element_size()
         buffers[tensor.name] = (
-            arena.narrow(0, layout.offsets[tensor.name], prod(tensor.shape) * itemsize).view(dtype).view(tensor.shape)
+            arena.narrow(0, layout.offsets[tensor.name], prod(geometry.receive_shape(tensor)) * itemsize)
+            .view(dtype)
+            .view(geometry.receive_shape(tensor))
         )
     return buffers

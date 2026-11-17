@@ -8,7 +8,7 @@ from torch.distributed.tensor.placement_types import _StridedShard
 
 
 @dataclass(frozen=True)
-class SourceLayout:
+class TensorLayout:
     global_shape: tuple[int, ...]
     mesh_shape: tuple[int, ...]
     shard_dims: tuple[int | None, ...]
@@ -22,7 +22,20 @@ class SourceLayout:
         return tuple(shape)
 
 
-def source_layout(shape: tuple[int, ...], mesh_shape: tuple[int, ...], placements: tuple) -> SourceLayout:
+def leading_destination(shape: tuple[int, ...], world_size: int) -> TensorLayout | None:
+    """Split the flattened leading region into equal contiguous receiver chunks."""
+    if world_size <= 0 or any(size <= 0 for size in shape):
+        raise ValueError("M2N destination mesh and tensor dimensions must be positive")
+    if not shape or world_size <= 1:
+        return None
+    if shape[0] % world_size == 0:
+        return TensorLayout(shape, (world_size,), (0,))
+    if len(shape) >= 2 and world_size % shape[0] == 0 and shape[1] % (world_size // shape[0]) == 0:
+        return TensorLayout(shape, (shape[0], world_size // shape[0]), (0, 1))
+    return None
+
+
+def source_layout(shape: tuple[int, ...], mesh_shape: tuple[int, ...], placements: tuple) -> TensorLayout:
     """Factor EP-first/FSDP-second ownership into two ordinary shard axes.
 
     The unsharded trailing dimensions are flattened to keep the transfer view
@@ -41,7 +54,7 @@ def source_layout(shape: tuple[int, ...], mesh_shape: tuple[int, ...], placement
             raise ValueError("M2N only supports leading-axis EP-first/FSDP-second strided sharding")
         if shape[0] % (fsdp * ep):
             raise ValueError("M2N requires uniformly sized EP/FSDP shards")
-        return SourceLayout((ep, shape[0] // ep, prod(shape[1:])), mesh_shape, (1, 0))
+        return TensorLayout((ep, shape[0] // ep, prod(shape[1:])), mesh_shape, (1, 0))
     if len(shape) > 3:
         raise ValueError("M2N ordinary source tensors support at most three dimensions")
     shard_dims = []
@@ -55,4 +68,4 @@ def source_layout(shape: tuple[int, ...], mesh_shape: tuple[int, ...], placement
             shard_dims.append(dim)
         else:
             raise ValueError(f"M2N does not support source placement {placement}")
-    return SourceLayout(shape, mesh_shape, tuple(shard_dims))
+    return TensorLayout(shape, mesh_shape, tuple(shard_dims))

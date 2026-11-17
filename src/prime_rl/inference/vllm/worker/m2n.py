@@ -5,17 +5,18 @@ from collections import defaultdict
 from typing import TYPE_CHECKING
 
 import torch
-from modelexpress.client import MxClient
 from modelexpress_rl.collective import LocalParamSpec, envs
 from modelexpress_rl.collective.spi import RefitCtx
 from vllm.config import set_current_vllm_config
 
 from prime_rl.inference.vllm.worker.composed import ComposedWeightUpdateWorker, TensorCopyPlan
 from prime_rl.inference.vllm.worker.weight_transfer import update_mla_absorbed_weights
+from prime_rl.transports.weights.m2n.bootstrap import M2NBootstrap
 from prime_rl.transports.weights.m2n.buffers import receive_buffer_layout, receive_buffer_views
 from prime_rl.transports.weights.m2n.plan import TransferGeometry
+from prime_rl.transports.weights.m2n.receiver import copy_sources, receive_candidates, replay_source
 from prime_rl.transports.weights.m2n.session import M2NSession
-from prime_rl.transports.weights.nixl.model_express import ModelExpressSession
+from prime_rl.transports.weights.nixl.graph import RecordedCopy
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -24,7 +25,7 @@ else:
 
 
 class GeneratorLoader:
-    def __init__(self, worker: "M2NWeightUpdateWorker", geometry: TransferGeometry) -> None:
+    def __init__(self, worker: "M2NWeightUpdateWorker", geometry: TransferGeometry, copies: list[RecordedCopy]) -> None:
         self.worker = worker
         self.geometry = geometry
         for alias, source in geometry.aliases.items():
@@ -32,10 +33,7 @@ class GeneratorLoader:
                 raise ValueError(f"Trainer ties {alias} to {source}, but inference does not")
         self._require_serial_pipeline()
         self.buffer_layout = receive_buffer_layout(geometry)
-        copies = worker.trace_weight_loads(geometry.tensor_table())
-        unused = {tensor.name for tensor in geometry.tensors} - {copy.source_name for copy in copies}
-        if unused:
-            raise ValueError(f"vLLM weight loading did not consume trainer tensors: {sorted(unused)}")
+        sources = copy_sources(geometry, copies)
         group_for = {name: i for i, group in enumerate(geometry.groups()) for name in group}
         reload_layers = {id(c.destination_module): c.destination_module for c in copies if not c.is_persistent}
         layer_groups = {}
@@ -51,12 +49,14 @@ class GeneratorLoader:
         self.layers = []
         for group in range(len(geometry.groups())):
             regular, persistent = defaultdict(list), defaultdict(list)
-            for copy in copies:
+            for copy, source in zip(copies, sources, strict=True):
                 if group_for[copy.source_name] != group:
                     continue
                 plans = persistent if copy.is_persistent else regular
+                buffer = self.buffers[copy.source_name]
+                start = worker.m2n_rank * buffer.numel() if copy.source_name in geometry.receive_shards else 0
                 plans[id(copy.destination_module)].append(
-                    TensorCopyPlan(copy, self.buffers[copy.source_name], copy.ops)
+                    TensorCopyPlan(copy, replay_source(buffer, source, start), source.replay_ops)
                 )
             self.layers.append(worker.build_layer_transfer_plans(reload_layers, regular, persistent))
 
@@ -69,7 +69,8 @@ class GeneratorLoader:
     def local_params(self) -> dict[str, LocalParamSpec]:
         return {
             tensor.name: LocalParamSpec(
-                base=self.buffers[tensor.name].view(tensor.source.global_shape), pre=self._prepare_receive
+                base=self.buffers[tensor.name].view(self.geometry.destination(tensor).local_shape),
+                pre=self._prepare_receive,
             )
             for tensor in self.geometry.tensors
         }
@@ -156,18 +157,17 @@ class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
         with torch.device(self.device), set_current_vllm_config(self.vllm_config):
             try:
                 if self.m2n_session is None:
-                    discovery = ModelExpressSession(
-                        MxClient(server_url=self.m2n_server_url),
-                        "inference",
-                        self.m2n_rank,
-                        f"m2n:{self.m2n_session_id}",
-                        f"inference-{self.m2n_rank}",
+                    bootstrap = M2NBootstrap(
+                        self.m2n_server_url, self.m2n_session_id, "inference", self.m2n_rank, self.m2n_timeout
                     )
-                    trainer = discovery.wait_for("trainer", count=1, timeout=self.m2n_timeout)[0]
-                    geometry = TransferGeometry.decode(discovery.fetch(trainer).nixl_metadata)
+                    geometry = bootstrap.source()
                     if geometry.inference_world_size != self.m2n_world_size:
                         raise ValueError("Trainer and inference worker counts disagree")
-                    loader = GeneratorLoader(self, geometry)
+                    copies = self.trace_weight_loads(geometry.tensor_table())
+                    sources = copy_sources(geometry, copies)
+                    candidates = receive_candidates(geometry, copies, sources, self.m2n_rank)
+                    geometry = bootstrap.propose(geometry, candidates)
+                    loader = GeneratorLoader(self, geometry, copies)
                     self.m2n_session = M2NSession(
                         server_url=self.m2n_server_url,
                         session_id=self.m2n_session_id,

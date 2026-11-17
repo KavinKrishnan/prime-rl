@@ -4,8 +4,15 @@ from pydantic import TypeAdapter, ValidationError
 
 from prime_rl.configs.shared import WeightBroadcastConfig
 from prime_rl.transports.weights.m2n.buffers import receive_buffer_layout, receive_buffer_views
-from prime_rl.transports.weights.m2n.layout import SourceLayout
+from prime_rl.transports.weights.m2n.layout import TensorLayout
 from prime_rl.transports.weights.m2n.plan import TensorGeometry, TrainerPublisher, TransferGeometry
+from prime_rl.transports.weights.m2n.receiver import (
+    agree_receive_shards,
+    copy_sources,
+    receive_candidates,
+    replay_source,
+)
+from prime_rl.transports.weights.nixl.graph import RecordedCopy, TensorOperation, apply_chain
 
 
 def test_m2n_requires_explicit_run_identity():
@@ -103,7 +110,7 @@ def test_bounded_receive_views_reuse_storage_only_between_groups():
         2,
         3,
         [
-            TensorGeometry(f"layers.{group}.{name}", shape, dtype, SourceLayout(shape, (2,), (None,)), f"layer.{group}")
+            TensorGeometry(f"layers.{group}.{name}", shape, dtype, TensorLayout(shape, (2,), (None,)), f"layer.{group}")
             for group in range(3)
             for name, shape, dtype in (("weight", (16, 16), "bfloat16"), ("bias", (3,), "float32"))
         ],
@@ -133,8 +140,8 @@ def test_bounded_receive_views_reuse_storage_only_between_groups():
 
 def test_receive_alignment_and_duplicate_names():
     tensors = [
-        TensorGeometry("a", (1,), "bfloat16", SourceLayout((1,), (1,), (None,)), "g"),
-        TensorGeometry("b", (), "float32", SourceLayout((), (1,), (None,)), "g"),
+        TensorGeometry("a", (1,), "bfloat16", TensorLayout((1,), (1,), (None,)), "g"),
+        TensorGeometry("b", (), "float32", TensorLayout((), (1,), (None,)), "g"),
     ]
     layout = receive_buffer_layout(TransferGeometry(1, 1, tensors, receive_buffer_bytes=260))
     assert layout.offsets == {"a": 0, "b": 256}
@@ -144,7 +151,7 @@ def test_receive_alignment_and_duplicate_names():
 
 
 def test_factored_metadata_keeps_engine_shape_and_transfer_view_separate():
-    source = SourceLayout((2, 8, 512), (2, 2), (1, 0))
+    source = TensorLayout((2, 8, 512), (2, 2), (1, 0))
     tensor = TensorGeometry("layers.0.expert", (16, 16, 32), "bfloat16", source, "layer.0")
     geometry = TransferGeometry.decode(TransferGeometry(4, 4, [tensor]).encode())
     parameter = geometry.plan().bulk[0]
@@ -170,3 +177,76 @@ def test_noncontiguous_source_is_rejected_before_capture():
             rank=0,
             keep_in_fp32=lambda _: False,
         )
+
+
+def test_receiver_agreement_and_replay_preserve_expert_values_and_precision():
+    tensors = [
+        TensorGeometry("expert", (16, 3, 5), "bfloat16", TensorLayout((2, 8, 15), (2, 2), (1, 0)), "g"),
+        TensorGeometry("bias", (16,), "float32", TensorLayout((16,), (4,), (0,)), "g"),
+    ]
+    geometry = TransferGeometry(4, 4, tensors)
+    full = {
+        "expert": torch.arange(240, dtype=torch.float32).reshape(16, 3, 5).bfloat16(),
+        "bias": torch.linspace(1.000001, 1.000009, 16),
+    }
+    copies_by_rank, sources_by_rank, candidates = [], [], []
+    for rank in range(4):
+        copies = [
+            RecordedCopy(
+                "expert", (TensorOperation("select", (0, expert)), TensorOperation("t")), None, "w", 0, (5, 3), (3, 1)
+            )
+            for expert in range(rank * 4, (rank + 1) * 4)
+        ]
+        # The float conversion must remain in the replay suffix even after rebasing.
+        copies.append(
+            RecordedCopy(
+                "bias",
+                (TensorOperation("narrow", (0, rank * 4, 4)), TensorOperation("bfloat16")),
+                None,
+                "bias",
+                0,
+                (4,),
+                (1,),
+            )
+        )
+        sources = copy_sources(geometry, copies)
+        copies_by_rank.append(copies)
+        sources_by_rank.append(sources)
+        candidates.append(receive_candidates(geometry, copies, sources, rank))
+    agreed = agree_receive_shards(geometry, candidates)
+    assert agreed.receive_shards == ("expert", "bias")
+    assert TransferGeometry.decode(agreed.encode()) == agreed
+    assert agreed.plan().bulk[0].dst_mesh.nested() == [[4, 5], [6, 7]]
+    layout = receive_buffer_layout(agreed)
+    assert layout.logical_bytes == (480 + 64) // 4
+    assert layout.arena_bytes < receive_buffer_layout(geometry).arena_bytes
+    for rank, (copies, sources) in enumerate(zip(copies_by_rank, sources_by_rank, strict=True)):
+        arena = torch.empty(layout.arena_bytes, dtype=torch.uint8)
+        buffers = receive_buffer_views(agreed, layout, arena)
+        for tensor in tensors:
+            buffers[tensor.name].copy_(full[tensor.name].chunk(4)[rank])
+            assert buffers[tensor.name].numel() == torch.Size(agreed.destination(tensor).local_shape).numel()
+        for copy, source in zip(copies, sources, strict=True):
+            buffer = buffers[copy.source_name]
+            actual = apply_chain(replay_source(buffer, source, rank * buffer.numel()), source.replay_ops)
+            expected = apply_chain(full[copy.source_name], copy.ops)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    # One rank requiring the full tensor prevents every rank from choosing a partial receive.
+    candidates[-1] = ()
+    assert agree_receive_shards(geometry, candidates).receive_shards == ()
+    with pytest.raises(ValueError, match="every inference rank"):
+        agree_receive_shards(geometry, candidates[:-1])
+    with pytest.raises(ValueError, match="outside"):
+        replay_source(torch.empty(60), sources_by_rank[3][0], 0)
+
+
+def test_noncontiguous_loader_read_keeps_full_bounded_tensor():
+    geometry = TransferGeometry(
+        2, 2, [TensorGeometry("weight", (8, 4), "bfloat16", TensorLayout((8, 4), (2,), (0,)), "g")]
+    )
+    copies = [RecordedCopy("weight", (TensorOperation("narrow", (1, 0, 2)),), None, "w", 0, (8, 2), (2, 1))]
+    sources = copy_sources(geometry, copies)
+    assert sources[0].source_shape == (8, 4)
+    assert receive_candidates(geometry, copies, sources, 0) == ()
+    with pytest.raises(ValueError, match="coverage mismatch"):
+        copy_sources(geometry, [])

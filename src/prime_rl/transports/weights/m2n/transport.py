@@ -3,18 +3,20 @@
 from pathlib import Path
 from typing import cast
 
+import msgspec
 import torch
+import torch.distributed as dist
 import torch.nn as nn
-from modelexpress.client import MxClient
 
 from prime_rl.configs.shared import M2NWeightBroadcastConfig
 from prime_rl.orchestrator.clients import init_model_express_broadcast
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.parallel_dims import ParallelDims
+from prime_rl.trainer.world import wait_for_master
 from prime_rl.transports.weights.base import WeightReceiver, WeightSender
-from prime_rl.transports.weights.m2n.plan import TrainerPublisher, parameter_aliases
+from prime_rl.transports.weights.m2n.bootstrap import M2NBootstrap
+from prime_rl.transports.weights.m2n.plan import TrainerPublisher, TransferGeometry, parameter_aliases
 from prime_rl.transports.weights.m2n.session import M2NSession
-from prime_rl.transports.weights.nixl.model_express import ModelExpressSession
 
 
 class M2NWeightSender(WeightSender):
@@ -38,15 +40,19 @@ class M2NWeightSender(WeightSender):
                 aliases=parameter_aliases(model),
                 receive_buffer_bytes=self.config.receive_buffer_bytes,
             )
+            encoded = [None]
             if self.world.is_master:
-                discovery = ModelExpressSession(
-                    MxClient(server_url=f"{self.config.host}:{self.config.port}"),
-                    "trainer",
-                    0,
-                    f"m2n:{self.config.session_id}",
-                    "trainer-table",
+                bootstrap = M2NBootstrap(
+                    f"{self.config.host}:{self.config.port}", self.config.session_id, "trainer", 0, self.config.timeout
                 )
-                discovery.publish(nixl_metadata=publisher.geometry.encode())
+                bootstrap.publish_source(publisher.geometry)
+                encoded[0] = bootstrap.agree(publisher.geometry).encode()
+            wait_for_master(f"m2n/plan/{self.config.session_id}", self.config.timeout)
+            dist.broadcast_object_list(encoded, src=0)
+            agreed = TransferGeometry.decode(encoded[0])
+            if msgspec.structs.replace(agreed, receive_shards=()) != publisher.geometry:
+                raise ValueError("M2N trainers disagree on source geometry")
+            publisher.geometry = agreed
             self.session = M2NSession(
                 server_url=f"{self.config.host}:{self.config.port}",
                 session_id=self.config.session_id,

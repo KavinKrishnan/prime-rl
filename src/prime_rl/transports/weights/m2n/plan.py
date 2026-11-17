@@ -9,7 +9,7 @@ from modelexpress_rl.collective.spi import RefitCtx
 from modelexpress_rl.collective.types import MeshSpec, ParamPlan, Placement, ReshardPlan
 from torch.distributed.tensor import DTensor
 
-from prime_rl.transports.weights.m2n.layout import SourceLayout, source_layout
+from prime_rl.transports.weights.m2n.layout import TensorLayout, leading_destination, source_layout
 from prime_rl.transports.weights.nixl.trainer_tensor_table import TrainerGroup, TrainerTensor, TrainerTensorTable
 
 
@@ -17,7 +17,7 @@ class TensorGeometry(msgspec.Struct, frozen=True):
     name: str
     shape: tuple[int, ...]
     dtype: str
-    source: SourceLayout
+    source: TensorLayout
     group: str
 
 
@@ -27,6 +27,7 @@ class TransferGeometry(msgspec.Struct, frozen=True):
     tensors: list[TensorGeometry]
     aliases: dict[str, str] = msgspec.field(default_factory=dict)
     receive_buffer_bytes: int = 1024**3
+    receive_shards: tuple[str, ...] = ()
 
     def encode(self) -> bytes:
         return msgspec.msgpack.encode(self)
@@ -42,6 +43,10 @@ class TransferGeometry(msgspec.Struct, frozen=True):
         return list(groups.values())
 
     def plan(self) -> ReshardPlan:
+        if len(set(self.receive_shards)) != len(self.receive_shards) or not set(self.receive_shards) <= {
+            tensor.name for tensor in self.tensors
+        }:
+            raise ValueError("M2N receive shards must be unique known tensor names")
         return ReshardPlan(
             bulk=[
                 ParamPlan(
@@ -53,14 +58,31 @@ class TransferGeometry(msgspec.Struct, frozen=True):
                     src_placements=tuple(
                         Placement.replicate() if dim is None else Placement.shard(dim) for dim in t.source.shard_dims
                     ),
-                    dst_mesh=MeshSpec((self.inference_world_size,), rank_offset=self.trainer_world_size),
-                    dst_placements=(Placement.replicate(),),
+                    dst_mesh=MeshSpec(self.destination(t).mesh_shape, rank_offset=self.trainer_world_size),
+                    dst_placements=tuple(
+                        Placement.replicate() if dim is None else Placement.shard(dim)
+                        for dim in self.destination(t).shard_dims
+                    ),
                     group_key=t.group,
                 )
                 for t in self.tensors
             ],
             source_partition_count=1,
         )
+
+    def destination(self, tensor: TensorGeometry) -> TensorLayout:
+        if tensor.name not in self.receive_shards:
+            return TensorLayout(tensor.source.global_shape, (self.inference_world_size,), (None,))
+        layout = leading_destination(tensor.source.global_shape, self.inference_world_size)
+        if not tensor.shape or tensor.shape[0] % self.inference_world_size or layout is None:
+            raise ValueError(f"M2N cannot represent a contiguous leading receiver shard for {tensor.name}")
+        return layout
+
+    def receive_shape(self, tensor: TensorGeometry) -> tuple[int, ...]:
+        if tensor.name not in self.receive_shards:
+            return tensor.shape
+        self.destination(tensor)
+        return (tensor.shape[0] // self.inference_world_size, *tensor.shape[1:])
 
     def tensor_table(self) -> TrainerTensorTable:
         groups: dict[str, list[TrainerTensor]] = {}
@@ -69,11 +91,11 @@ class TransferGeometry(msgspec.Struct, frozen=True):
         return TrainerTensorTable([], 1, [TrainerGroup(name, tensors) for name, tensors in groups.items()])
 
 
-def local_tensor(value: torch.Tensor, world_size: int, rank: int) -> tuple[torch.Tensor, SourceLayout]:
+def local_tensor(value: torch.Tensor, world_size: int, rank: int) -> tuple[torch.Tensor, TensorLayout]:
     """Validate the rank grid before passing local storage to a collective."""
     if not isinstance(value, DTensor):
         local = value.detach()
-        layout = SourceLayout(tuple(value.shape), (world_size,), (None,))
+        layout = TensorLayout(tuple(value.shape), (world_size,), (None,))
     else:
         mesh = value.device_mesh.mesh
         coordinate = value.device_mesh.get_coordinate()

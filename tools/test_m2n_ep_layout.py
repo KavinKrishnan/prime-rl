@@ -18,7 +18,7 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor.parallel import parallelize_module
 
 from prime_rl.trainer.distributed.expert_parallel import ExpertWeightParallel
-from prime_rl.transports.weights.m2n.layout import SourceLayout, source_layout
+from prime_rl.transports.weights.m2n.layout import TensorLayout, source_layout
 
 
 def run_case(comm, rank, ep, dtype, rounds):
@@ -39,7 +39,7 @@ def run_case(comm, rank, ep, dtype, rounds):
         torch.testing.assert_close(value.full_tensor(), expected, rtol=0, atol=0)
         metadata[0] = asdict(layout)
     dist.broadcast_object_list(metadata, src=0)
-    layout = SourceLayout(**metadata[0])
+    layout = TensorLayout(**metadata[0])
     physical_shape = layout.global_shape
     placements = [Replicate() if dim is None else Shard(dim) for dim in layout.shard_dims]
     src_mesh = torch.arange(4).reshape(layout.mesh_shape).tolist()
