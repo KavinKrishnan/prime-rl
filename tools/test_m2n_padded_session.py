@@ -101,12 +101,6 @@ def main():
         timeout=90,
     )
     library = str(Path(os.environ["M2N_EXPECT_LIBRARY"]).resolve())
-    libraries = {
-        str(Path(line.split()[-1]).resolve())
-        for line in Path("/proc/self/maps").read_text().splitlines()
-        if "libnccl_m2n.so" in line
-    }
-    assert libraries == {library}, libraries
     rows = []
     for step in range(args.rounds):
         if step and rank < 4:
@@ -120,6 +114,13 @@ def main():
             else:
                 session.client.update_weights(version, group)
         session.finish(version, operation)
+        if step == 0:
+            libraries = {
+                str(Path(line.split()[-1]).resolve())
+                for line in Path("/proc/self/maps").read_text().splitlines()
+                if "libnccl_m2n.so" in line
+            }
+            assert libraries == {library}, libraries
         if rank >= 4:
             for name, original in expected.items():
                 buffer = engine.buffers[name].flatten()
