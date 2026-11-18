@@ -33,6 +33,8 @@ def receive_candidates(
         by_name.setdefault(copy.source_name, []).append(source)
     candidates = []
     for tensor in geometry.tensors:
+        if prod(tensor.shape) != prod(tensor.source.global_shape):
+            continue
         if not tensor.shape or tensor.shape[0] % geometry.inference_world_size:
             continue
         if leading_destination(tensor.source.global_shape, geometry.inference_world_size) is None:

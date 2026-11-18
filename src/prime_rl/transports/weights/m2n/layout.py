@@ -1,4 +1,4 @@
-"""Contiguous transfer views for supported DTensor ownership layouts."""
+"""Physical transfer layouts for supported DTensor ownership."""
 
 from dataclasses import dataclass
 from math import prod
@@ -35,11 +35,20 @@ def leading_destination(shape: tuple[int, ...], world_size: int) -> TensorLayout
     return None
 
 
-def source_layout(shape: tuple[int, ...], mesh_shape: tuple[int, ...], placements: tuple) -> TensorLayout:
-    """Factor EP-first/FSDP-second ownership into two ordinary shard axes.
+def leading_shard_shape(shape: tuple[int, ...], world_size: int, rank: int) -> tuple[int, ...]:
+    """Torch's leading chunk shape, including a partial or empty final chunk."""
+    if not shape or world_size <= 0 or not 0 <= rank < world_size:
+        raise ValueError("M2N leading shard needs a tensor dimension and a valid source rank")
+    chunk = (shape[0] + world_size - 1) // world_size
+    return (max(0, min(chunk, shape[0] - rank * chunk)), *shape[1:])
 
-    The unsharded trailing dimensions are flattened to keep the transfer view
-    within native M2N's three-dimensional tensor limit. No data is reordered.
+
+def source_layout(shape: tuple[int, ...], mesh_shape: tuple[int, ...], placements: tuple) -> TensorLayout:
+    """Represent source ownership using divisible ordinary shard axes.
+
+    EP/FSDP views flatten the unsharded tail to fit the three-dimensional limit.
+    Uneven one-axis leading chunks instead pad the physical extent; their typed
+    staging buffers supply zero padding without changing logical weight shapes.
     """
     if any(size <= 0 for size in shape):
         raise ValueError("M2N source dimensions must be positive")
@@ -57,6 +66,10 @@ def source_layout(shape: tuple[int, ...], mesh_shape: tuple[int, ...], placement
         return TensorLayout((ep, shape[0] // ep, prod(shape[1:])), mesh_shape, (1, 0))
     if len(shape) > 3:
         raise ValueError("M2N ordinary source tensors support at most three dimensions")
+    if len(mesh_shape) == 1 and type(placements[0]) is Shard and placements[0].dim == 0 and shape:
+        size = mesh_shape[0]
+        padded = ((shape[0] + size - 1) // size * size, *shape[1:])
+        return TensorLayout(padded, mesh_shape, (0,))
     shard_dims = []
     for size, placement in zip(mesh_shape, placements, strict=True):
         if type(placement) is Replicate:

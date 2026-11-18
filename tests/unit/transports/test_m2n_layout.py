@@ -3,7 +3,7 @@ import torch
 from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 
-from prime_rl.transports.weights.m2n.layout import leading_destination, source_layout
+from prime_rl.transports.weights.m2n.layout import leading_destination, leading_shard_shape, source_layout
 
 
 @pytest.mark.parametrize("fsdp,ep", [(2, 2), (2, 4), (4, 2), (8, 32)])
@@ -58,3 +58,21 @@ def test_receiver_chunks_match_logical_expert_ranges(fsdp, ep, receivers, dtype)
         torch.testing.assert_close(actual.reshape_as(expected), expected, rtol=0, atol=0)
         assert actual.data_ptr() == expected.data_ptr()
     assert leading_destination((3, 8, 5), 4) is None
+
+
+@pytest.mark.parametrize("rows,world", [(3, 4), (5, 4), (7, 4), (32, 256), (128, 256)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_padding_preserves_uneven_source_chunks(rows, world, dtype):
+    full = torch.arange(rows * 5, dtype=torch.float32).reshape(rows, 5).to(dtype)
+    layout = source_layout(tuple(full.shape), (world,), (Shard(0),))
+    reference_chunks = list(full.chunk(world))
+    pieces = []
+    for rank in range(world):
+        expected = reference_chunks[rank] if rank < len(reference_chunks) else full[:0]
+        assert leading_shard_shape(tuple(full.shape), world, rank) == expected.shape
+        staged = torch.zeros(layout.local_shape, dtype=dtype)
+        staged[: expected.shape[0]].copy_(expected)
+        pieces.append(staged)
+    rebuilt = torch.cat(pieces)
+    torch.testing.assert_close(rebuilt[:rows], full, atol=0, rtol=0)
+    assert not torch.count_nonzero(rebuilt[rows:])

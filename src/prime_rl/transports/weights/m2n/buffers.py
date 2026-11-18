@@ -13,6 +13,7 @@ class ReceiveBufferLayout:
     offsets: dict[str, int]
     group_bytes: tuple[int, ...]
     logical_bytes: int  # Per receiver, summed across groups, excluding alignment padding.
+    physical_bytes: int  # Includes source padding transferred for uneven FSDP chunks.
 
     @property
     def arena_bytes(self) -> int:
@@ -26,13 +27,14 @@ def receive_buffer_layout(geometry: TransferGeometry) -> ReceiveBufferLayout:
     offsets = {}
     group_bytes: dict[str, int] = {}
     logical_bytes = 0
+    physical_bytes = 0
     for tensor in geometry.tensors:
         if tensor.name in offsets:
             raise ValueError(f"Duplicate M2N tensor name: {tensor.name}")
         if any(size <= 0 for size in tensor.shape):
             raise ValueError(f"M2N receive tensor {tensor.name} must have positive dimensions")
         itemsize = torch.empty((), dtype=getattr(torch, tensor.dtype), device="meta").element_size()
-        nbytes = prod(geometry.receive_shape(tensor)) * itemsize
+        nbytes = prod(geometry.destination(tensor).local_shape) * itemsize
         # CUDA allocations are aligned; align each view as well, including mixed wire dtypes.
         offset = (group_bytes.get(tensor.group, 0) + 255) // 256 * 256
         end = offset + nbytes
@@ -44,13 +46,15 @@ def receive_buffer_layout(geometry: TransferGeometry) -> ReceiveBufferLayout:
             )
         offsets[tensor.name] = offset
         group_bytes[tensor.group] = end
-        logical_bytes += nbytes
-    return ReceiveBufferLayout(offsets, tuple(group_bytes.values()), logical_bytes)
+        physical_bytes += nbytes
+        logical_bytes += prod(geometry.receive_shape(tensor)) * itemsize
+    return ReceiveBufferLayout(offsets, tuple(group_bytes.values()), logical_bytes, physical_bytes)
 
 
 def receive_buffer_views(
     geometry: TransferGeometry, layout: ReceiveBufferLayout, arena: torch.Tensor
 ) -> dict[str, torch.Tensor]:
+    """Return physical buffers; replay views select the useful logical contents."""
     if arena.dtype != torch.uint8 or arena.ndim != 1 or not arena.is_contiguous():
         raise ValueError("M2N receive arena must be a contiguous one-dimensional byte tensor")
     if arena.numel() < layout.arena_bytes:
@@ -60,8 +64,8 @@ def receive_buffer_views(
         dtype = getattr(torch, tensor.dtype)
         itemsize = torch.empty((), dtype=dtype, device="meta").element_size()
         buffers[tensor.name] = (
-            arena.narrow(0, layout.offsets[tensor.name], prod(geometry.receive_shape(tensor)) * itemsize)
+            arena.narrow(0, layout.offsets[tensor.name], prod(geometry.destination(tensor).local_shape) * itemsize)
             .view(dtype)
-            .view(geometry.receive_shape(tensor))
+            .view(geometry.destination(tensor).local_shape)
         )
     return buffers

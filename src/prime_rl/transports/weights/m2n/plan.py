@@ -9,7 +9,7 @@ from modelexpress_rl.collective.spi import RefitCtx
 from modelexpress_rl.collective.types import MeshSpec, ParamPlan, Placement, ReshardPlan
 from torch.distributed.tensor import DTensor
 
-from prime_rl.transports.weights.m2n.layout import TensorLayout, leading_destination, source_layout
+from prime_rl.transports.weights.m2n.layout import TensorLayout, leading_destination, leading_shard_shape, source_layout
 from prime_rl.transports.weights.nixl.trainer_tensor_table import TrainerGroup, TrainerTensor, TrainerTensorTable
 
 
@@ -73,6 +73,8 @@ class TransferGeometry(msgspec.Struct, frozen=True):
     def destination(self, tensor: TensorGeometry) -> TensorLayout:
         if tensor.name not in self.receive_shards:
             return TensorLayout(tensor.source.global_shape, (self.inference_world_size,), (None,))
+        if torch.Size(tensor.shape).numel() != torch.Size(tensor.source.global_shape).numel():
+            raise ValueError("M2N padded source tensors require a replicated receive region")
         layout = leading_destination(tensor.source.global_shape, self.inference_world_size)
         if not tensor.shape or tensor.shape[0] % self.inference_world_size or layout is None:
             raise ValueError(f"M2N cannot represent a contiguous leading receiver shard for {tensor.name}")
@@ -105,6 +107,11 @@ def local_tensor(value: torch.Tensor, world_size: int, rank: int) -> tuple[torch
         local = value.to_local().detach()
     if not local.is_contiguous():
         raise ValueError("M2N source views require contiguous local storage")
+    if torch.Size(layout.global_shape).numel() != value.numel():
+        expected = leading_shard_shape(tuple(value.shape), world_size, rank)
+        if tuple(local.shape) != expected:
+            raise ValueError(f"M2N uneven local source shape {tuple(local.shape)} differs from {expected}")
+        return local, layout
     if local.numel() != torch.Size(layout.local_shape).numel():
         raise ValueError(f"Local tensor shape {tuple(local.shape)} does not match transfer shape {layout.local_shape}")
     return local.view(layout.local_shape), layout
@@ -145,8 +152,11 @@ class TrainerPublisher:
             match = re.search(r"(?:^|\.)layers\.(\d+)(?=\.|$)", name)
             group = f"layer.{int(match.group(1))}" if match else "non_layer"
             tensors.append(TensorGeometry(name, tuple(value.shape), str(dtype).removeprefix("torch."), source, group))
-            staging = torch.empty(local.shape, dtype=dtype, device=local.device)
-            self._specs[name] = LocalParamSpec(base=local, pre=self._stage(staging))
+            staging = torch.empty(source.local_shape, dtype=dtype, device=local.device)
+            if local.numel() != staging.numel():
+                staging.zero_()
+            target = staging.flatten().narrow(0, 0, local.numel()).view_as(local)
+            self._specs[name] = LocalParamSpec(base=local, pre=self._stage(staging, target))
         if not tensors:
             raise ValueError("M2N requires at least one floating-point weight")
         self.geometry = TransferGeometry(
@@ -154,9 +164,9 @@ class TrainerPublisher:
         )
 
     @staticmethod
-    def _stage(staging: torch.Tensor):
+    def _stage(staging: torch.Tensor, target: torch.Tensor):
         def stage(source: torch.Tensor) -> RefitCtx:
-            staging.copy_(source)
+            target.copy_(source)
             return RefitCtx(buf=staging)
 
         return stage

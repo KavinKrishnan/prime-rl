@@ -82,6 +82,7 @@ class ProbeM2NWorker(M2NWeightUpdateWorker):
             "receive_budget_bytes": loader.geometry.receive_buffer_bytes,
             "receive_arena_bytes": loader.arena.numel(),
             "logical_receive_bytes": loader.buffer_layout.logical_bytes,
+            "physical_receive_bytes": loader.buffer_layout.physical_bytes,
             "full_logical_weight_bytes": sum(
                 prod(tensor.shape) * torch.empty((), dtype=getattr(torch, tensor.dtype), device="meta").element_size()
                 for tensor in loader.geometry.tensors

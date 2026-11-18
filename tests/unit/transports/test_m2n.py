@@ -161,7 +161,7 @@ def test_factored_metadata_keeps_engine_shape_and_transfer_view_separate():
     assert geometry.tensor_table().groups[0].tensors[0].shape == (16, 16, 32)
     layout = receive_buffer_layout(geometry)
     arena = torch.empty(layout.arena_bytes, dtype=torch.uint8)
-    logical = receive_buffer_views(geometry, layout, arena)[tensor.name]
+    logical = receive_buffer_views(geometry, layout, arena)[tensor.name].view(tensor.shape)
     physical = logical.view(source.global_shape)
     expected = torch.arange(logical.numel(), dtype=torch.float32).reshape_as(logical).bfloat16()
     physical.copy_(expected.view_as(physical))
@@ -224,7 +224,8 @@ def test_receiver_agreement_and_replay_preserve_expert_values_and_precision():
         arena = torch.empty(layout.arena_bytes, dtype=torch.uint8)
         buffers = receive_buffer_views(agreed, layout, arena)
         for tensor in tensors:
-            buffers[tensor.name].copy_(full[tensor.name].chunk(4)[rank])
+            expected = full[tensor.name].chunk(4)[rank]
+            buffers[tensor.name].view_as(expected).copy_(expected)
             assert buffers[tensor.name].numel() == torch.Size(agreed.destination(tensor).local_shape).numel()
         for copy, source in zip(copies, sources, strict=True):
             buffer = buffers[copy.source_name]
@@ -250,3 +251,21 @@ def test_noncontiguous_loader_read_keeps_full_bounded_tensor():
     assert receive_candidates(geometry, copies, sources, 0) == ()
     with pytest.raises(ValueError, match="coverage mismatch"):
         copy_sources(geometry, [])
+
+
+def test_padded_storage_counts_physical_bytes_and_hides_padding_from_replay():
+    geometry = TransferGeometry(
+        4,
+        2,
+        [TensorGeometry("weight", (3, 5), "float32", TensorLayout((4, 5), (4,), (0,)), "g")],
+        receive_buffer_bytes=80,
+    )
+    copies = [RecordedCopy("weight", (), None, "w", 0, (3, 5), (5, 1))]
+    sources = copy_sources(geometry, copies)
+    assert receive_candidates(geometry, copies, sources, 0) == ()
+    layout = receive_buffer_layout(geometry)
+    assert layout.logical_bytes == 60
+    assert layout.physical_bytes == layout.arena_bytes == 80
+    buffer = receive_buffer_views(geometry, layout, torch.empty(80, dtype=torch.uint8))["weight"]
+    buffer.copy_(torch.arange(20).reshape(4, 5))
+    torch.testing.assert_close(replay_source(buffer, sources[0], 0), torch.arange(15).reshape(3, 5).float())
