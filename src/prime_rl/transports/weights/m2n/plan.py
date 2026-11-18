@@ -105,8 +105,6 @@ def local_tensor(value: torch.Tensor, world_size: int, rank: int) -> tuple[torch
             raise ValueError("M2N requires a trainer mesh in global rank order containing every trainer")
         layout = source_layout(tuple(value.shape), tuple(mesh.shape), value.placements)
         local = value.to_local().detach()
-    if not local.is_contiguous():
-        raise ValueError("M2N source views require contiguous local storage")
     if torch.Size(layout.global_shape).numel() != value.numel():
         expected = leading_shard_shape(tuple(value.shape), world_size, rank)
         if tuple(local.shape) != expected:
@@ -114,7 +112,8 @@ def local_tensor(value: torch.Tensor, world_size: int, rank: int) -> tuple[torch
         return local, layout
     if local.numel() != torch.Size(layout.local_shape).numel():
         raise ValueError(f"Local tensor shape {tuple(local.shape)} does not match transfer shape {layout.local_shape}")
-    return local.view(layout.local_shape), layout
+    # The pre hook packs logical element order into the typed physical staging view.
+    return local, layout
 
 
 def parameter_aliases(model: torch.nn.Module) -> dict[str, str]:
@@ -148,6 +147,10 @@ class TrainerPublisher:
             if name in aliases or not value.is_floating_point():
                 continue
             local, source = local_tensor(value, trainer_world_size, rank)
+            if rank == 0 and not local.is_contiguous():
+                from prime_rl.utils.logger import get_logger
+
+                get_logger().info(f"Packing M2N source {name}: shape={tuple(local.shape)}, stride={local.stride()}")
             dtype = torch.float32 if keep_in_fp32(name) else torch.bfloat16
             match = re.search(r"(?:^|\.)layers\.(\d+)(?=\.|$)", name)
             group = f"layer.{int(match.group(1))}" if match else "non_layer"

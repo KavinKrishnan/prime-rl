@@ -168,15 +168,29 @@ def test_factored_metadata_keeps_engine_shape_and_transfer_view_separate():
     torch.testing.assert_close(logical, expected, rtol=0, atol=0)
 
 
-def test_noncontiguous_source_is_rejected_before_capture():
-    with pytest.raises(ValueError, match="contiguous"):
-        TrainerPublisher(
-            {"weight": torch.empty(4, 8).t()},
-            trainer_world_size=1,
-            inference_world_size=1,
-            rank=0,
-            keep_in_fp32=lambda _: False,
-        )
+@pytest.mark.parametrize("fp32", [False, True])
+@pytest.mark.parametrize("view", ["transpose", "slice", "expert"])
+def test_noncontiguous_source_packs_into_stable_typed_staging(fp32, view):
+    base = torch.arange(120, dtype=torch.float32)
+    source = {
+        "transpose": base.reshape(10, 12).t(),
+        "slice": base.reshape(10, 12)[:, ::2],
+        "expert": base.reshape(3, 5, 8).transpose(1, 2),
+    }[view]
+    assert not source.is_contiguous()
+    publisher = TrainerPublisher(
+        {"weight": source}, trainer_world_size=1, inference_world_size=1, rank=0, keep_in_fp32=lambda _: fp32
+    )
+    spec = publisher.local_params()["weight"]
+    assert spec.base.data_ptr() == source.data_ptr()
+    staging = spec.enter().buf
+    assert staging.is_contiguous()
+    for version in range(3):
+        source.add_(0.001 + version)
+        expected = torch.tensor(source.tolist(), dtype=torch.float32 if fp32 else torch.bfloat16)
+        actual = spec.enter().buf
+        assert actual.data_ptr() == staging.data_ptr()
+        torch.testing.assert_close(actual.view_as(expected), expected, rtol=0, atol=0)
 
 
 def test_receiver_agreement_and_replay_preserve_expert_values_and_precision():
