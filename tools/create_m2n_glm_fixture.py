@@ -26,7 +26,10 @@ def main():
     token_config = {"vocab_size": 512, "pad_token_id": 0, "bos_token_id": 1, "eos_token_id": 2}
     if args.tokenizer_source:
         source_config = json.loads((args.tokenizer_source / "config.json").read_text())
-        token_config = {name: source_config[name] for name in token_config}
+        token_config = {
+            "vocab_size": source_config["vocab_size"],
+            **{name: source_config.get(name) for name in ("pad_token_id", "bos_token_id", "eos_token_id")},
+        }
     config = GlmMoeDsaConfig(
         **token_config,
         hidden_size=512,
