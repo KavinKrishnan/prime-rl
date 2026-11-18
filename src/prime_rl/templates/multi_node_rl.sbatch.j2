@@ -37,6 +37,7 @@ export GPUS_PER_NODE={{ gpus_per_node }}
 export ROUTER_PORT={{ router_port }}
 export INFERENCE_TP={{ inference_tp }}
 export INFERENCE_DP_LOCAL=$((GPUS_PER_NODE / INFERENCE_TP))
+if [ "$INFERENCE_TP" -gt "$GPUS_PER_NODE" ]; then export INFERENCE_DP_LOCAL=1; fi
 export INFERENCE_DATA_PARALLEL_RPC_PORT={{ inference_data_parallel_rpc_port }}
 {% if is_disaggregated -%}
 export NUM_PREFILL_NODES={{ num_prefill_nodes }}
@@ -118,6 +119,8 @@ done
 {%- else -%}
 # External-LB: one endpoint per DP rank (BACKEND_PORT + dp_local) on each node.
 for ((n=0; n<NUM_INFER_NODES; n++)); do
+    # A TP replica spanning hosts exposes only its head API server.
+    if [ "$INFERENCE_TP" -gt "$GPUS_PER_NODE" ] && [ "$n" -ne 0 ]; then continue; fi
     host="${INFER_HOSTS[$n]}"
     for ((k=0; k<INFERENCE_DP_LOCAL; k++)); do
         ADMIN_URLS="${ADMIN_URLS:+$ADMIN_URLS }http://${host}:$((BACKEND_PORT + k))/v1"
@@ -476,6 +479,12 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
     REPLICA_HEAD_HOST="${HOSTNAMES[$((REPLICA_IDX * NODES_PER_INFER_REPLICA))]}"
     INFER_GROUP_DP=$((NODES_PER_INFER_REPLICA * INFERENCE_DP_LOCAL))
     if [ "$RANK_IN_REPLICA" -eq 0 ]; then DP_ADDR="$LOCAL_IP"; else DP_ADDR="$REPLICA_HEAD_HOST"; fi
+    if [ "$INFERENCE_TP" -gt "$GPUS_PER_NODE" ]; then
+        HEADLESS=false
+        if [ "$RANK_IN_REPLICA" -ne 0 ]; then HEADLESS=true; fi
+        RANK_EXTRA="{\"nnodes\": $NODES_PER_INFER_REPLICA, \"node_rank\": $RANK_IN_REPLICA, \"master_addr\": \"$REPLICA_HEAD_HOST\", \"master_port\": 29501, \"distributed_executor_backend\": \"mp\", \"headless\": $HEADLESS}"
+        launch_inference_rank "$BACKEND_PORT" "$(seq -s, 0 $((GPUS_PER_NODE - 1)))" 1 "" "$RANK_EXTRA" "" "$(rank_log "$INFER_NODE_RANK" 0)"
+    else
     for ((d=0; d<INFERENCE_DP_LOCAL; d++)); do
         RANK_GPUS=$(seq -s, $((d * INFERENCE_TP)) $((d * INFERENCE_TP + INFERENCE_TP - 1)))
         RANK_LOG=$(rank_log "$INFER_NODE_RANK" "$d")
@@ -491,6 +500,7 @@ if [ "$SLURM_PROCID" -lt "$NUM_INFER_NODES" ]; then
             launch_inference_rank "$((BACKEND_PORT + d))" "$RANK_GPUS" 1 "" "" "" "$RANK_LOG"
         fi
     done
+    fi
 {%- endif %}
 
 else

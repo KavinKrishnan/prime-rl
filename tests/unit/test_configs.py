@@ -751,12 +751,13 @@ def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
     assert reloaded == config
 
 
-def test_multi_node_auto_inference_parallelism():
+@pytest.mark.parametrize("tp,ep", [(4, False), (16, False), (16, True)])
+def test_multi_node_auto_inference_parallelism(tp, ep):
     config = RLConfig.model_validate(
         {
             "trainer": {},
             "orchestrator": {},
-            "inference": {"vllm": {"tensor_parallel_size": 4}},
+            "inference": {"vllm": {"tensor_parallel_size": tp, "enable_expert_parallel": ep}},
             "deployment": {
                 "type": "multi_node",
                 "gpus_per_node": 8,
@@ -768,8 +769,38 @@ def test_multi_node_auto_inference_parallelism():
     )
 
     assert config.inference is not None
-    assert config.inference.vllm.data_parallel_size_local == 2
-    assert config.inference.vllm.data_parallel_size == 2
+    assert config.inference.vllm.data_parallel_size_local == (2 if tp == 4 else 1)
+    assert config.inference.vllm.data_parallel_size == (2 if tp == 4 else 1)
+    if tp == 16:
+        assert config.inference.vllm.nnodes == 2
+        assert config.inference.vllm.distributed_executor_backend == "mp"
+        reloaded = RLConfig.model_validate(dump_resolved_config(config, exclude={"slurm", "dry_run", "clean"}))
+        assert reloaded.inference.vllm == config.inference.vllm
+        assert reloaded.deployment == config.deployment
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"tensor_parallel_size": 12},
+        {"tensor_parallel_size": 32},
+        {"data_parallel_size": 2},
+        {"pipeline_parallel_size": 2},
+        {"nnodes": 3},
+        {"distributed_executor_backend": "ray"},
+    ],
+)
+def test_multi_node_tp_rejects_mismatched_topology(overrides):
+    with pytest.raises(ValidationError, match="Multi-node TP|nnodes"):
+        RLConfig.model_validate(
+            {
+                "trainer": {},
+                "orchestrator": {},
+                "inference": {"vllm": {"tensor_parallel_size": 16, **overrides}},
+                "deployment": {"type": "multi_node", "gpus_per_node": 8, "num_train_nodes": 1, "num_infer_nodes": 2},
+                "slurm": {},
+            }
+        )
 
 
 def test_disaggregated_inference_inherits_deployment_gpus_per_node():

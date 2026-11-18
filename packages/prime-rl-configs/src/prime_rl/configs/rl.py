@@ -653,10 +653,36 @@ class RLConfig(BaseConfig):
                     self.deployment.num_train_nodes // self.deployment.nodes_per_fsdp_group
                 )
 
+            multinode_tp = (
+                self.inference is not None
+                and self.inference.deployment.type != "disaggregated"
+                and self.inference.vllm.tensor_parallel_size > self.deployment.gpus_per_node
+            )
+            if multinode_tp:
+                vllm = self.inference.vllm
+                tp = vllm.tensor_parallel_size
+                nodes = self.deployment.infer_nodes_per_replica
+                if tp % self.deployment.gpus_per_node or tp != nodes * self.deployment.gpus_per_node:
+                    raise ValueError("Multi-node TP must exactly fill the inference hosts in one replica")
+                if self.deployment.num_infer_replicas != 1 or vllm.data_parallel_size != 1:
+                    raise ValueError("Multi-node TP currently requires one inference replica with DP1")
+                if getattr(vllm, "pipeline_parallel_size", 1) != 1:
+                    raise ValueError("Multi-node TP currently requires PP1")
+                if getattr(vllm, "distributed_executor_backend", None) not in (None, "mp"):
+                    raise ValueError("Multi-node TP requires the native mp executor")
+                if getattr(vllm, "nnodes", nodes) != nodes:
+                    raise ValueError("vLLM nnodes must match deployment.num_infer_nodes")
+                if vllm.data_parallel_size_local not in (None, 1) or vllm.api_server_count != 1:
+                    raise ValueError("Multi-node TP requires one API server and one local DP replica")
+                vllm.data_parallel_size_local = 1
+                vllm.distributed_executor_backend = "mp"
+                vllm.nnodes = nodes
+
             if (
                 self.inference is not None
                 and self.inference.vllm.enable_expert_parallel
                 and self.inference.deployment.type != "disaggregated"
+                and not multinode_tp
             ):
                 inference_tp = self.inference.vllm.tensor_parallel_size
                 if self.deployment.gpus_per_node % inference_tp != 0:
@@ -696,6 +722,7 @@ class RLConfig(BaseConfig):
                 self.inference is not None
                 and not self.inference.vllm.enable_expert_parallel
                 and self.inference.deployment.type != "disaggregated"
+                and not multinode_tp
             ):
                 dp_per_node = self.deployment.gpus_per_node // self.inference.vllm.tensor_parallel_size
                 if self.inference.vllm.data_parallel_size == 1 and dp_per_node > 1:
