@@ -169,13 +169,15 @@ def test_factored_metadata_keeps_engine_shape_and_transfer_view_separate():
 
 
 @pytest.mark.parametrize("fp32", [False, True])
-@pytest.mark.parametrize("view", ["transpose", "slice", "expert"])
+@pytest.mark.parametrize("view", ["transpose", "slice", "expert", "gate", "up"])
 def test_noncontiguous_source_packs_into_stable_typed_staging(fp32, view):
     base = torch.arange(120, dtype=torch.float32)
     source = {
         "transpose": base.reshape(10, 12).t(),
         "slice": base.reshape(10, 12)[:, ::2],
         "expert": base.reshape(3, 5, 8).transpose(1, 2),
+        "gate": base.reshape(3, 10, 4)[:, :5],
+        "up": base.reshape(3, 10, 4)[:, 5:],
     }[view]
     assert not source.is_contiguous()
     publisher = TrainerPublisher(

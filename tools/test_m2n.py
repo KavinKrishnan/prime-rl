@@ -168,12 +168,16 @@ def trainer(args):
     parallel_dims = ParallelDims(
         dp_replicate=1, dp_shard=args.trainers, cp=1, pp=1, ep=args.trainer_ep, world_size=args.trainers
     )
-    if args.optimizer_steps or args.trainer_ep > 1:
+    if args.optimizer_steps or args.trainer_ep > 1 or args.runtime_fusions:
         from prime_rl.configs.trainer import ModelConfig
         from prime_rl.trainer.model import setup_fsdp
         from prime_rl.trainer.moe_runtime import configure_moe_runtime
 
         model_config = ModelConfig(name=args.model, ep=args.trainer_ep, offload="none")
+        if args.runtime_fusions:
+            from prime_rl.trainer.models.fusions import apply_model_fusions
+
+            apply_model_fusions(model, model_config.fusions.enabled)
         inject_prime_lm_head(model)
         configure_moe_runtime(model, model_config, parallel_dims)
         setup_fsdp(model, model_config, parallel_dims)
@@ -342,6 +346,7 @@ def generator(args):
                 "control": control,
                 "rounds": results,
                 "optimizer_steps": args.optimizer_steps,
+                "runtime_fusions": args.runtime_fusions,
                 "fresh_engine": fresh_check,
             },
             indent=2,
@@ -359,6 +364,7 @@ def main():
     parser.add_argument("--generators", type=int, default=1)
     parser.add_argument("--generator-ep", action="store_true")
     parser.add_argument("--fresh-reference", action="store_true")
+    parser.add_argument("--runtime-fusions", action="store_true")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--receive-buffer-bytes", type=int, default=512 * 1024**2)
     parser.add_argument("--optimizer-steps", action="store_true")
@@ -411,6 +417,8 @@ def main():
         common.append("--generator-ep")
     if args.fresh_reference:
         common.append("--fresh-reference")
+    if args.runtime_fusions:
+        common.append("--runtime-fusions")
     env = dict(
         os.environ,
         PYTHONPATH=str(Path(__file__).parent) + os.pathsep + os.environ.get("PYTHONPATH", ""),
