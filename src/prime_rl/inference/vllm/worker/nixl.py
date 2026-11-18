@@ -78,7 +78,9 @@ class NIXLWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
         session_id: str = "default",
     ) -> None:
         del inference_world_size
-        global_rank = rank_offset + self.device.index
+        # Hosts in one TP group reuse CUDA indices; native worker ranks remain unique.
+        worker_rank = self.rank if self.parallel_config.nnodes_within_dp > 1 else self.device.index
+        global_rank = rank_offset + worker_rank
         server_url = f"{host}:{port}"
         set_ucx_env_defaults(self.device.index)
         self.nixl_agent = NixlAgent(make_agent_name("inference", global_rank))
