@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import torch
@@ -16,11 +17,18 @@ from prime_rl.trainer.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaFo
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--tokenizer-source", type=Path, help="Use this checkpoint's vocabulary and tokenizer for framework tests"
+    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     torch.manual_seed(1729)
+    token_config = {"vocab_size": 512, "pad_token_id": 0, "bos_token_id": 1, "eos_token_id": 2}
+    if args.tokenizer_source:
+        source_config = json.loads((args.tokenizer_source / "config.json").read_text())
+        token_config = {name: source_config[name] for name in token_config}
     config = GlmMoeDsaConfig(
-        vocab_size=512,
+        **token_config,
         hidden_size=512,
         intermediate_size=1024,
         moe_intermediate_size=512,
@@ -39,9 +47,6 @@ def main():
         index_head_dim=128,
         index_topk=2048,
         max_position_embeddings=4096,
-        pad_token_id=0,
-        bos_token_id=1,
-        eos_token_id=2,
         architectures=["GlmMoeDsaForCausalLM"],
     )
     model = GlmMoeDsaForCausalLM(config).float()
@@ -52,6 +57,9 @@ def main():
     apply_prime_to_hf(state, model.conversion_chain(config))
     state = {name: tensor.contiguous() for name, tensor in state.items()}
     config.save_pretrained(args.output)
+    if args.tokenizer_source:
+        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
+            shutil.copyfile(args.tokenizer_source / name, args.output / name)
     checkpoint = args.output / "model.safetensors"
     save_file(state, checkpoint)
     manifest = {
