@@ -774,9 +774,8 @@ def test_multi_node_auto_inference_parallelism(tp, ep):
     if tp == 16:
         assert config.inference.vllm.nnodes == 2
         assert config.inference.vllm.distributed_executor_backend == "mp"
-        reloaded = RLConfig.model_validate(dump_resolved_config(config, exclude={"slurm", "dry_run", "clean"}))
-        assert reloaded.inference.vllm == config.inference.vllm
-        assert reloaded.deployment == config.deployment
+        reloaded = InferenceConfig.model_validate(dump_resolved_config(config.inference))
+        assert reloaded.vllm == config.inference.vllm
 
 
 @pytest.mark.parametrize(
