@@ -1,10 +1,13 @@
 """Opt-in, buffered timings for one M2N policy update."""
 
 import json
+import logging
 import os
+import socket
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from typing import Any
 
 
@@ -104,10 +107,32 @@ class UpdateProfile:
         )
 
     def emit(self, status: str) -> None:
-        from prime_rl.utils.logger import get_logger
+        try:
+            _emit_record(self.record(status))
+        except Exception:
+            # Failed diagnostics must not replace the update's result or exception.
+            pass
 
-        payload = json.dumps(self.record(status), separators=(",", ":"), allow_nan=False)
-        get_logger().info(f"M2N_PROFILE_JSON {payload}")
+
+def _emit_record(record: dict[str, Any]) -> None:
+    payload = json.dumps(record, separators=(",", ":"), allow_nan=False)
+    directory = os.environ.get("MX_NCCL_REFIT_PROFILE_DIR")
+    if directory:
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        # Resolve identity after fork; large records cannot share a logging pipe.
+        destination = path / f"{socket.gethostname()}.{os.getpid()}.primerl.log"
+        handler = logging.FileHandler(destination, encoding="utf-8")
+    else:
+        handler = logging.StreamHandler()
+    logger = logging.Logger(__name__, level=logging.INFO)
+    logger.propagate = False
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(handler)
+    try:
+        logger.info("M2N_PROFILE_JSON %s", payload)
+    finally:
+        handler.close()
 
 
 def stage(profile: UpdateProfile | None, name: str, group_id: int | None = None):

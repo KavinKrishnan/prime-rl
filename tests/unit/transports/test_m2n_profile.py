@@ -1,4 +1,8 @@
 import json
+import logging
+import multiprocessing
+import os
+import socket
 from types import SimpleNamespace
 
 import pytest
@@ -69,7 +73,9 @@ def test_failed_span_closes_without_swallowing_error():
     assert record["spans"][1]["parent_span_id"] is None
 
 
-def test_profiling_requires_explicit_opt_in(monkeypatch):
+def test_profiling_requires_explicit_opt_in(monkeypatch, tmp_path):
+    directory = tmp_path / "disabled-profiles"
+    monkeypatch.setenv("MX_NCCL_REFIT_PROFILE_DIR", str(directory))
     monkeypatch.delenv("MX_NCCL_REFIT_PROFILE", raising=False)
     assert not profile_enabled()
     monkeypatch.setenv("MX_NCCL_REFIT_PROFILE", "0")
@@ -78,3 +84,74 @@ def test_profiling_requires_explicit_opt_in(monkeypatch):
     assert profile_enabled()
     with stage(None, "disabled", 0):
         pass
+    assert not directory.exists()
+
+
+def test_profile_emits_once_to_file_without_framework_logging(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("MX_NCCL_REFIT_PROFILE_DIR", str(tmp_path / "profiles"))
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "level", logging.WARNING)
+    original_handlers = list(root.handlers)
+    for version in ("0", "1"):
+        profile = UpdateProfile(session_id="run", worker_id="trainer:0", role="trainer", rank=0, version=version)
+        profile.emit("completed")
+    [path] = (tmp_path / "profiles").glob("*.log")
+    assert path.name == f"{socket.gethostname()}.{os.getpid()}.primerl.log"
+    records = [json.loads(line.split("M2N_PROFILE_JSON ", 1)[1]) for line in path.read_text().splitlines()]
+    assert [record["version"] for record in records] == ["0", "1"]
+    captured = capsys.readouterr()
+    assert not captured.out and not captured.err
+    assert root.handlers == original_handlers and root.level == logging.WARNING
+
+
+def _emit_large_process_record(rank):
+    profile = UpdateProfile(session_id="run", worker_id=f"generator:{rank}", role="generator", rank=rank, version="0")
+    for group in range(4096):
+        with profile.span("replay_cpu", group):
+            pass
+    profile.emit("completed")
+
+
+def test_large_profiles_use_post_fork_process_files(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("MX_NCCL_REFIT_PROFILE_DIR", str(tmp_path))
+    context = multiprocessing.get_context("fork")
+    processes = [context.Process(target=_emit_large_process_record, args=(rank,)) for rank in range(4)]
+    try:
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(timeout=15)
+            assert process.exitcode == 0
+        paths = sorted(tmp_path.glob("*.log"))
+        assert {path.name for path in paths} == {
+            f"{socket.gethostname()}.{process.pid}.primerl.log" for process in processes
+        }
+        seen = set()
+        for path in paths:
+            assert path.stat().st_size > 512 * 1024
+            [line] = path.read_text().splitlines()
+            record = json.loads(line.split("M2N_PROFILE_JSON ", 1)[1])
+            assert len(record["spans"]) == 4096
+            seen.add(record["rank"])
+        assert seen == set(range(4))
+        captured = capsys.readouterr()
+        assert not captured.out and not captured.err
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+            if process.pid is not None:
+                process.join(timeout=5)
+
+
+def test_stderr_fallback_and_sink_failure_preserve_update(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("MX_NCCL_REFIT_PROFILE_DIR", raising=False)
+    profile = UpdateProfile(session_id="run", worker_id="trainer:0", role="trainer", rank=0, version="0")
+    profile.emit("completed")
+    captured = capsys.readouterr()
+    assert not captured.out and captured.err.count("M2N_PROFILE_JSON ") == 1
+    blocked = tmp_path / "file"
+    blocked.write_text("not a directory")
+    monkeypatch.setenv("MX_NCCL_REFIT_PROFILE_DIR", str(blocked))
+    profile.emit("failed")
+    assert blocked.read_text() == "not a directory"

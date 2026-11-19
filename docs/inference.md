@@ -103,6 +103,17 @@ weights and KV cache. Trainer staging still holds a local wire-format shard.
 Each receiver still receives complete logical tensors before applying TP slicing;
 the arena bounds residency, not transferred bytes.
 
+Set `MX_NCCL_REFIT_PROFILE=1` on both roles to collect update-stage diagnostics.
+For multiprocess runs, also set `MX_NCCL_REFIT_PROFILE_DIR` to a directory collected
+with the job logs. Each process appends complete JSON records to
+`<hostname>.<pid>.primerl.log`; the profiled MX client uses the same directory with
+the `mx_collective` suffix. This avoids interleaving large records in shared log
+pipes. Records are written after their measured intervals close. An unset or
+empty directory sends records to stderr instead. Profiling is disabled by default
+and creates no files when disabled. These stage timings exclude bootstrap,
+pre-broadcast trainer drain, filesystem handshake, and HTTP pause/resume; they are
+not the full framework broadcast time. Enabled instrumentation adds overhead.
+
 PrimeRL pauses inference and clears cached KV state before acknowledging the trainer.
 Paused requests recompute their context after resuming with the new weights. Every participant
 uses the offered policy version, and the update returns only after ModelExpress
