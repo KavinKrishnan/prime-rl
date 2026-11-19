@@ -6,6 +6,7 @@ from prime_rl.configs.shared import WeightBroadcastConfig
 from prime_rl.transports.weights.m2n.buffers import receive_buffer_layout, receive_buffer_views
 from prime_rl.transports.weights.m2n.layout import TensorLayout
 from prime_rl.transports.weights.m2n.plan import TensorGeometry, TrainerPublisher, TransferGeometry
+from prime_rl.transports.weights.m2n.profile import UpdateProfile
 from prime_rl.transports.weights.m2n.receiver import (
     agree_receive_shards,
     copy_sources,
@@ -49,6 +50,7 @@ def test_geometry_and_staging_preserve_precision_and_source_values():
     assert plan.bulk[0].dst_mesh.ranks() == [2, 3, 4]
     assert geometry.groups() == [["layers.0.weight"], ["layers.1.weight"], ["norm.weight"]]
     specs = publisher.local_params()
+    publisher.profile = UpdateProfile(session_id="test", worker_id="trainer:0", role="trainer", rank=0, version="0")
     for version in range(3):
         state["layers.0.weight"].add_(version)
         for name, spec in specs.items():
@@ -58,6 +60,10 @@ def test_geometry_and_staging_preserve_precision_and_source_values():
             torch.testing.assert_close(value, state[name].to(dtype), rtol=0, atol=0)
             assert value.data_ptr() != state[name].data_ptr()
     assert geometry.tensor_table().groups[0].tensors[0].shape == (4, 4)
+    aggregates = publisher.profile.record("completed")["aggregated_host_spans"]
+    assert {item["group_id"] for item in aggregates} == {0, 1, 2}
+    assert all(item["count"] == 3 for item in aggregates)
+    assert sum(item["copied_output_bytes"] for item in aggregates) == 3 * (16 * 2 + 8 * 2 + 2 * 4)
 
 
 def test_empty_weight_set_is_rejected():

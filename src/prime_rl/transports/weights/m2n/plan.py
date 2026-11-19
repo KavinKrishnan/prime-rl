@@ -10,6 +10,7 @@ from modelexpress_rl.collective.types import MeshSpec, ParamPlan, Placement, Res
 from torch.distributed.tensor import DTensor
 
 from prime_rl.transports.weights.m2n.layout import TensorLayout, leading_destination, leading_shard_shape, source_layout
+from prime_rl.transports.weights.m2n.profile import UpdateProfile, stage
 from prime_rl.transports.weights.nixl.trainer_tensor_table import TrainerGroup, TrainerTensor, TrainerTensorTable
 
 
@@ -142,6 +143,8 @@ class TrainerPublisher:
 
         aliases = aliases or {}
         tensors = []
+        self.profile: UpdateProfile | None = None
+        group_ids: dict[str, int] = {}
         self._specs: dict[str, LocalParamSpec] = {}
         for name, value in sorted(state_dict.items()):
             if name in aliases or not value.is_floating_point():
@@ -154,25 +157,33 @@ class TrainerPublisher:
             dtype = torch.float32 if keep_in_fp32(name) else torch.bfloat16
             match = re.search(r"(?:^|\.)layers\.(\d+)(?=\.|$)", name)
             group = f"layer.{int(match.group(1))}" if match else "non_layer"
+            group_id = group_ids.setdefault(group, len(group_ids))
             tensors.append(TensorGeometry(name, tuple(value.shape), str(dtype).removeprefix("torch."), source, group))
             staging = torch.empty(source.local_shape, dtype=dtype, device=local.device)
             if local.numel() != staging.numel():
                 staging.zero_()
             target = staging.flatten().narrow(0, 0, local.numel()).view_as(local)
-            self._specs[name] = LocalParamSpec(base=local, pre=self._stage(staging, target))
+            self._specs[name] = LocalParamSpec(base=local, pre=self._stage(staging, target, group_id))
         if not tensors:
             raise ValueError("M2N requires at least one floating-point weight")
         self.geometry = TransferGeometry(
             trainer_world_size, inference_world_size, tensors, aliases, receive_buffer_bytes
         )
 
-    @staticmethod
-    def _stage(staging: torch.Tensor, target: torch.Tensor):
-        def stage(source: torch.Tensor) -> RefitCtx:
-            target.copy_(source)
+    def _stage(self, staging: torch.Tensor, target: torch.Tensor, group_id: int):
+        nbytes = target.numel() * target.element_size()
+
+        def prepare(source: torch.Tensor) -> RefitCtx:
+            profile = self.profile
+            if profile is None:
+                target.copy_(source)
+            else:
+                started = profile.clock()
+                target.copy_(source)
+                profile.aggregate("source_stage_cpu", group_id, started, profile.clock(), nbytes=nbytes)
             return RefitCtx(buf=staging)
 
-        return stage
+        return prepare
 
     def capture(self) -> ReshardPlan:
         return self.geometry.plan()
@@ -185,7 +196,8 @@ class TrainerPublisher:
 
     def start_new_round(self, version: str) -> None:
         # Order optimizer writes before M2N's transfer streams consume the source.
-        torch.cuda.synchronize()
+        with stage(self.profile, "publisher_start_sync"):
+            torch.cuda.synchronize()
 
     def cleanup(self) -> None:
         self._specs.clear()

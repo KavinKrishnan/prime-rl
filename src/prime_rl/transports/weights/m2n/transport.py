@@ -16,6 +16,7 @@ from prime_rl.trainer.world import wait_for_master
 from prime_rl.transports.weights.base import WeightReceiver, WeightSender
 from prime_rl.transports.weights.m2n.bootstrap import M2NBootstrap
 from prime_rl.transports.weights.m2n.plan import TrainerPublisher, TransferGeometry, parameter_aliases
+from prime_rl.transports.weights.m2n.profile import stage
 from prime_rl.transports.weights.m2n.session import M2NSession
 
 
@@ -64,9 +65,14 @@ class M2NWeightSender(WeightSender):
                 timeout=self.config.timeout,
             )
         version, operation = self.session.start(step)
-        for group in range(len(self.session.groups)):
-            self.session.client.publish_weights(version, group)
-        self.session.finish(version, operation)
+        try:
+            for group in range(len(self.session.groups)):
+                with stage(self.session.profile, "group_publish", group):
+                    self.session.client.publish_weights(version, group)
+            self.session.finish(version, operation)
+        except BaseException:
+            self.session.finish_profile("failed")
+            raise
 
 
 class M2NWeightReceiver(WeightReceiver):

@@ -14,6 +14,7 @@ from prime_rl.inference.vllm.worker.weight_transfer import update_mla_absorbed_w
 from prime_rl.transports.weights.m2n.bootstrap import M2NBootstrap
 from prime_rl.transports.weights.m2n.buffers import receive_buffer_layout, receive_buffer_views
 from prime_rl.transports.weights.m2n.plan import TransferGeometry
+from prime_rl.transports.weights.m2n.profile import UpdateProfile, stage
 from prime_rl.transports.weights.m2n.receiver import copy_sources, receive_candidates, replay_source
 from prime_rl.transports.weights.m2n.session import M2NSession
 from prime_rl.transports.weights.nixl.graph import RecordedCopy
@@ -28,6 +29,7 @@ class GeneratorLoader:
     def __init__(self, worker: "M2NWeightUpdateWorker", geometry: TransferGeometry, copies: list[RecordedCopy]) -> None:
         self.worker = worker
         self.geometry = geometry
+        self.profile: UpdateProfile | None = None
         for alias, source in geometry.aliases.items():
             if worker.raw_model.get_parameter(alias) is not worker.raw_model.get_parameter(source):
                 raise ValueError(f"Trainer ties {alias} to {source}, but inference does not")
@@ -89,19 +91,36 @@ class GeneratorLoader:
         from vllm.model_executor.model_loader.reload.layerwise import initialize_layerwise_reload
 
         self._require_serial_pipeline()
-        initialize_layerwise_reload(self.worker.raw_model)
+        with stage(self.profile, "reload_initialize"):
+            initialize_layerwise_reload(self.worker.raw_model)
 
     def install(self, layer_group_id: int) -> None:
         with torch.cuda.stream(self.stream):
-            self.worker.replay_layers(self.layers[layer_group_id])
+            profile = self.profile
+            if profile is None:
+                self.worker.replay_layers(self.layers[layer_group_id])
+            else:
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                with stage(profile, "replay_cpu", layer_group_id):
+                    start.record(self.stream)
+                    self.worker.replay_layers(self.layers[layer_group_id])
+                    end.record(self.stream)
+                profile.add_cuda_events("replay_stream", layer_group_id, start, end)
             self._installed.record(self.stream)
 
     def finish(self) -> None:
         from vllm.model_executor.model_loader.reload.layerwise import finalize_layerwise_reload
 
-        finalize_layerwise_reload(self.worker.raw_model, self.worker.model_runner.model_config)
-        update_mla_absorbed_weights(self.worker.raw_model)
-        torch.cuda.synchronize(self.worker.device)
+        with stage(self.profile, "reload_finalize_cpu"):
+            finalize_layerwise_reload(self.worker.raw_model, self.worker.model_runner.model_config)
+        with stage(self.profile, "mla_refresh_cpu"):
+            update_mla_absorbed_weights(self.worker.raw_model)
+        with stage(self.profile, "loader_finish_sync"):
+            torch.cuda.synchronize(self.worker.device)
+        if self.profile is not None:
+            with stage(self.profile, "resolve_cuda_timings"):
+                self.profile.resolve_cuda_events()
 
     def cleanup(self) -> None:
         self.layers.clear()
@@ -180,10 +199,13 @@ class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
                     )
                 version, operation = self.m2n_session.start(weight_version)
                 for group in range(len(self.m2n_session.groups)):
-                    self.m2n_session.client.update_weights(version, group)
+                    with stage(self.m2n_session.profile, "group_issue_wait_install", group):
+                        self.m2n_session.client.update_weights(version, group)
                 self.m2n_session.finish(version, operation)
                 self.m2n_version = weight_version
             except BaseException:
                 # A partially installed policy must never be served or retried in place.
                 self.m2n_failed = True
+                if self.m2n_session is not None:
+                    self.m2n_session.finish_profile("failed")
                 raise
