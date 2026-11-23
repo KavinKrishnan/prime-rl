@@ -25,18 +25,18 @@ class M2NBootstrap:
     def agree(self, geometry: TransferGeometry) -> TransferGeometry:
         receivers = self.sources.wait_for("inference", count=geometry.inference_world_size, timeout=self.timeout)
         candidates = [
-            msgspec.msgpack.decode(self.sources.fetch(peer).nixl_metadata, type=tuple[str, ...]) for peer in receivers
+            msgspec.msgpack.decode(self.sources.fetch(peer).nixl_metadata, type=dict[str, int]) for peer in receivers
         ]
         agreed = agree_receive_shards(geometry, candidates)
         self.plans.publish(nixl_metadata=agreed.encode())
         return agreed
 
-    def propose(self, geometry: TransferGeometry, candidates: tuple[str, ...]) -> TransferGeometry:
+    def propose(self, geometry: TransferGeometry, candidates: dict[str, int]) -> TransferGeometry:
         self.sources.publish(nixl_metadata=msgspec.msgpack.encode(candidates))
         trainer = self.plans.wait_for("trainer", count=1, timeout=self.timeout)[0]
         agreed = TransferGeometry.decode(self.plans.fetch(trainer).nixl_metadata)
-        if msgspec.structs.replace(agreed, receive_shards=()) != geometry:
+        if msgspec.structs.replace(agreed, receive_shards={}) != geometry:
             raise ValueError("M2N agreement changed source geometry")
-        if not set(agreed.receive_shards) <= set(candidates):
+        if any(candidates.get(name) != axis for name, axis in agreed.receive_shards.items()):
             raise ValueError("M2N agreement selects a receive region this worker cannot use")
         return agreed

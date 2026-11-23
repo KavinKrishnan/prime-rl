@@ -5,6 +5,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import msgspec
 import torch
 from modelexpress_rl.collective import LocalParamSpec, envs
 from modelexpress_rl.collective.spi import RefitCtx
@@ -38,7 +39,7 @@ class GeneratorLoader:
                 raise ValueError(f"Trainer ties {alias} to {source}, but inference does not")
         self._require_serial_pipeline()
         self.buffer_layout = receive_buffer_layout(geometry)
-        sources = copy_sources(geometry, copies)
+        sources = copy_sources(geometry, copies, rank=worker.m2n_rank)
         group_for = {name: i for i, group in enumerate(geometry.groups()) for name in group}
         reload_layers = {id(c.destination_module): c.destination_module for c in copies if not c.is_persistent}
         layer_groups = {}
@@ -59,7 +60,7 @@ class GeneratorLoader:
                     continue
                 plans = persistent if copy.is_persistent else regular
                 buffer = self.buffers[copy.source_name]
-                start = worker.m2n_rank * buffer.numel() if copy.source_name in geometry.receive_shards else 0
+                start = worker.m2n_rank * buffer.numel() if geometry.receive_shards.get(copy.source_name) == 0 else 0
                 plans[id(copy.destination_module)].append(
                     TensorCopyPlan(copy, replay_source(buffer, source, start), source.replay_ops)
                 )
@@ -195,6 +196,8 @@ class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
                     candidates = receive_candidates(geometry, copies, sources, self.m2n_rank)
                     geometry = bootstrap.propose(geometry, candidates)
                     loader = GeneratorLoader(self, geometry, copies)
+                    if self.m2n_rank == 0:
+                        (self.m2n_control_dir / "m2n-receive-geometry.json").write_bytes(msgspec.json.encode(geometry))
                     self.m2n_session = M2NSession(
                         server_url=self.m2n_server_url,
                         session_id=self.m2n_session_id,

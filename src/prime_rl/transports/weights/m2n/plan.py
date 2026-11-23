@@ -28,7 +28,7 @@ class TransferGeometry(msgspec.Struct, frozen=True):
     tensors: list[TensorGeometry]
     aliases: dict[str, str] = msgspec.field(default_factory=dict)
     receive_buffer_bytes: int = 1024**3
-    receive_shards: tuple[str, ...] = ()
+    receive_shards: dict[str, int] = msgspec.field(default_factory=dict)
 
     def encode(self) -> bytes:
         return msgspec.msgpack.encode(self)
@@ -44,10 +44,8 @@ class TransferGeometry(msgspec.Struct, frozen=True):
         return list(groups.values())
 
     def plan(self) -> ReshardPlan:
-        if len(set(self.receive_shards)) != len(self.receive_shards) or not set(self.receive_shards) <= {
-            tensor.name for tensor in self.tensors
-        }:
-            raise ValueError("M2N receive shards must be unique known tensor names")
+        if not set(self.receive_shards) <= {tensor.name for tensor in self.tensors}:
+            raise ValueError("M2N receive shards must name known tensors")
         return ReshardPlan(
             bulk=[
                 ParamPlan(
@@ -76,6 +74,13 @@ class TransferGeometry(msgspec.Struct, frozen=True):
             return TensorLayout(tensor.source.global_shape, (self.inference_world_size,), (None,))
         if torch.Size(tensor.shape).numel() != torch.Size(tensor.source.global_shape).numel():
             raise ValueError("M2N padded source tensors require a replicated receive region")
+        axis = self.receive_shards[tensor.name]
+        if type(axis) is not int or not 0 <= axis < len(tensor.shape):
+            raise ValueError(f"Invalid M2N receiver shard axis for {tensor.name}: {axis}")
+        if axis:
+            if tensor.source.global_shape != tensor.shape or tensor.shape[axis] % self.inference_world_size:
+                raise ValueError(f"M2N cannot represent a non-leading receiver shard for {tensor.name}")
+            return TensorLayout(tensor.shape, (self.inference_world_size,), (axis,))
         layout = leading_destination(tensor.source.global_shape, self.inference_world_size)
         if not tensor.shape or tensor.shape[0] % self.inference_world_size or layout is None:
             raise ValueError(f"M2N cannot represent a contiguous leading receiver shard for {tensor.name}")
@@ -85,7 +90,9 @@ class TransferGeometry(msgspec.Struct, frozen=True):
         if tensor.name not in self.receive_shards:
             return tensor.shape
         self.destination(tensor)
-        return (tensor.shape[0] // self.inference_world_size, *tensor.shape[1:])
+        shape = list(tensor.shape)
+        shape[self.receive_shards[tensor.name]] //= self.inference_world_size
+        return tuple(shape)
 
     def tensor_table(self) -> TrainerTensorTable:
         groups: dict[str, list[TrainerTensor]] = {}

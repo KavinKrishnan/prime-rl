@@ -52,7 +52,7 @@ class M2NWeightSender(WeightSender):
             wait_for_master(f"m2n/plan/{self.config.session_id}", self.config.timeout)
             dist.broadcast_object_list(encoded, src=0)
             agreed = TransferGeometry.decode(encoded[0])
-            if msgspec.structs.replace(agreed, receive_shards=()) != publisher.geometry:
+            if msgspec.structs.replace(agreed, receive_shards={}) != publisher.geometry:
                 raise ValueError("M2N trainers disagree on source geometry")
             publisher.geometry = agreed
             self.session = M2NSession(
