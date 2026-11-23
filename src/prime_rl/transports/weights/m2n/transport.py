@@ -15,6 +15,7 @@ from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.world import wait_for_master
 from prime_rl.transports.weights.base import WeightReceiver, WeightSender
 from prime_rl.transports.weights.m2n.bootstrap import M2NBootstrap
+from prime_rl.transports.weights.m2n.operation import OPERATION_FILE
 from prime_rl.transports.weights.m2n.plan import TrainerPublisher, TransferGeometry, parameter_aliases
 from prime_rl.transports.weights.m2n.profile import stage
 from prime_rl.transports.weights.m2n.session import M2NSession
@@ -64,7 +65,7 @@ class M2NWeightSender(WeightSender):
                 device=torch.device("cuda", torch.cuda.current_device()),
                 timeout=self.config.timeout,
             )
-        version, operation = self.session.start(step)
+        version, operation = self.session.start(step, operation_path=step_dir / OPERATION_FILE)
         try:
             for group in range(len(self.session.groups)):
                 with stage(self.session.profile, "group_publish", group):
@@ -88,6 +89,7 @@ class M2NWeightReceiver(WeightReceiver):
             self.config.timeout,
             self.config.inference_world_size,
             self.config.session_id,
+            control_dir=str(self.broadcast_dir.resolve()),
         )
 
     async def receive(self, step: int) -> None:

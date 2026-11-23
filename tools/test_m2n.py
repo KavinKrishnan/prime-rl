@@ -286,7 +286,9 @@ def generator(args):
     corrupted = generate()
     assert corrupted != reference, (corrupted, reference)
     host, port = args.endpoint.rsplit(":", 1)
-    llm.collective_rpc("init_broadcaster", args=(host, int(port), 0, args.generators, 300, args.session))
+    init_args = (host, int(port), 0, args.generators, 300, args.session)
+    init_kwargs = {"control_dir": str(get_broadcast_dir(Path(args.output)).resolve())}
+    llm.collective_rpc("init_broadcaster", args=init_args, kwargs=init_kwargs)
     results = []
     for step in range(args.rounds):
         step_dir = get_step_path(get_broadcast_dir(Path(args.output)), step)
@@ -310,7 +312,7 @@ def generator(args):
         assert actual == generate(), "M2N and native loading generated different tokens"
         if step == 0:
             assert actual == reference, (actual, reference)
-            llm.collective_rpc("init_broadcaster", args=(host, int(port), 0, args.generators, 300, args.session))
+            llm.collective_rpc("init_broadcaster", args=init_args, kwargs=init_kwargs)
         # A lost HTTP response may repeat the same version; it must not re-enter NCCL.
         llm.collective_rpc("update_weights_from_path", kwargs={"weight_version": step})
         memory = llm.collective_rpc("receive_memory")

@@ -1,7 +1,9 @@
 """M2N membership and version completion shared by trainer and inference."""
 
 import atexit
+import hashlib
 import time
+from pathlib import Path
 from uuid import uuid4
 
 import grpc
@@ -11,6 +13,7 @@ from modelexpress_rl.collective import RefitClientGenerator, RefitClientTrainer
 from modelexpress_rl.collective.backend import require_nccl_m2n
 from modelexpress_rl.collective.rendezvous import CollectiveRendezvous
 
+from prime_rl.transports.weights.m2n.operation import OperationReference, wait_operation
 from prime_rl.transports.weights.m2n.plan import TransferGeometry
 from prime_rl.transports.weights.m2n.profile import UpdateProfile, profile_enabled, stage
 
@@ -34,6 +37,7 @@ class M2NSession:
         self.engine = engine
         self.role = "trainer" if trainer else "generator"
         self.rank = rank
+        self.geometry_digest = hashlib.sha256(geometry.encode()).hexdigest()
         self.profile: UpdateProfile | None = None
         self.channel = grpc.insecure_channel(server_url)
         self.rendezvous = CollectiveRendezvous(self.channel, rpc_timeout_s=min(timeout, 30))
@@ -64,7 +68,7 @@ class M2NSession:
         atexit.register(self.close)
         self.client.compute_plan()
 
-    def start(self, step: int) -> tuple[str, str]:
+    def start(self, step: int, *, operation_path: Path | None = None) -> tuple[str, str]:
         version = str(step)
         self.profile = (
             UpdateProfile(
@@ -81,8 +85,33 @@ class M2NSession:
         if self.profile is not None:
             self.profile.counters["expected_groups"] = len(self.groups)
         try:
-            with stage(self.profile, "create_operation"):
-                operation = self.client.create_operation(version, key_prefix=f"prime-rl:{self.session_id}")
+            if operation_path is None:
+                with stage(self.profile, "create_operation"):
+                    operation = self.client.create_operation(version, key_prefix=f"prime-rl:{self.session_id}")
+            else:
+                membership = self.client.membership
+                reference = OperationReference(
+                    self.session_id, version, membership.group_id, membership.epoch, self.geometry_digest, ""
+                )
+                creator = self.role == "trainer" and self.rank == 0
+                if self.profile is not None:
+                    self.profile.counters["single_operation"] = 1
+                    self.profile.counters["operation_creation_requests"] = int(creator)
+                if creator:
+                    with stage(self.profile, "create_operation"):
+                        operation = self.client.create_operation(version, key_prefix=f"prime-rl:{self.session_id}")
+                    with stage(self.profile, "publish_operation_reference"):
+                        OperationReference(
+                            reference.session_id,
+                            reference.version,
+                            reference.group_id,
+                            reference.epoch,
+                            reference.geometry_digest,
+                            operation,
+                        ).publish(operation_path)
+                else:
+                    with stage(self.profile, "wait_operation_reference"):
+                        operation = wait_operation(operation_path, reference, self.timeout)
             # The client combines operation binding with engine preparation.
             with stage(self.profile, "start_weight_update"):
                 self.client.start_weight_update(version, operation)

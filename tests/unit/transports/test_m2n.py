@@ -16,6 +16,58 @@ from prime_rl.transports.weights.m2n.receiver import (
 from prime_rl.transports.weights.nixl.graph import RecordedCopy, TensorOperation, apply_chain
 
 
+def test_operation_reference_is_complete_and_cannot_be_replaced(tmp_path):
+    from prime_rl.transports.weights.m2n.operation import OperationReference, wait_operation
+
+    reference = OperationReference("session", "3", "group", 2, "geometry", "operation")
+    expected = OperationReference("session", "3", "group", 2, "geometry", "")
+    path = tmp_path / "operation.json"
+    reference.publish(path)
+    assert wait_operation(path, expected, 0) == "operation"
+    with pytest.raises(FileExistsError):
+        OperationReference("session", "3", "group", 2, "geometry", "other").publish(path)
+    assert wait_operation(path, expected, 0) == "operation"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("session_id", "old"),
+        ("version", "2"),
+        ("group_id", "old"),
+        ("epoch", 1),
+        ("geometry_digest", "old"),
+        ("operation_id", " "),
+    ],
+)
+def test_operation_reference_rejects_wrong_identity(tmp_path, field, value):
+    import msgspec
+
+    from prime_rl.transports.weights.m2n.operation import OperationReference, wait_operation
+
+    reference = OperationReference("session", "3", "group", 2, "geometry", "operation")
+    expected = msgspec.structs.replace(reference, operation_id="")
+    path = tmp_path / "operation.json"
+    msgspec.structs.replace(reference, **{field: value}).publish(path)
+    with pytest.raises(ValueError, match="does not match"):
+        wait_operation(path, expected, 0)
+
+
+def test_operation_reference_missing_or_malformed_fails(tmp_path):
+    import msgspec
+
+    from prime_rl.transports.weights.m2n.operation import OperationReference, wait_operation
+
+    expected = OperationReference("session", "3", "group", 2, "geometry", "")
+    path = tmp_path / "operation.json"
+    with pytest.raises(TimeoutError, match="No M2N operation"):
+        wait_operation(path, expected, 0)
+    path.write_bytes(b'{"session_id":')
+    with pytest.raises(msgspec.DecodeError):
+        wait_operation(path, expected, 0)
+
+
 def test_m2n_requires_explicit_run_identity():
     adapter = TypeAdapter(WeightBroadcastConfig)
     with pytest.raises(ValidationError):

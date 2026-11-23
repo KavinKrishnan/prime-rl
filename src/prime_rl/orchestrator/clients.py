@@ -526,6 +526,8 @@ async def init_model_express_broadcast(
     timeout: int,
     inference_world_size: int,
     session_id: str,
+    *,
+    control_dir: str | None = None,
 ) -> None:
     """Configure every vLLM worker for a ModelExpress weight transport."""
     admin_clients = admin_plane.clients
@@ -545,6 +547,7 @@ async def init_model_express_broadcast(
                 "inference_world_size": inference_world_size,
                 "timeout": timeout,
                 "session_id": session_id,
+                **({"control_dir": control_dir} if control_dir is not None else {}),
             },
         )
 

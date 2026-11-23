@@ -2,6 +2,7 @@
 
 import os
 from collections import defaultdict
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -13,11 +14,13 @@ from prime_rl.inference.vllm.worker.composed import ComposedWeightUpdateWorker, 
 from prime_rl.inference.vllm.worker.weight_transfer import update_mla_absorbed_weights
 from prime_rl.transports.weights.m2n.bootstrap import M2NBootstrap
 from prime_rl.transports.weights.m2n.buffers import receive_buffer_layout, receive_buffer_views
+from prime_rl.transports.weights.m2n.operation import OPERATION_FILE
 from prime_rl.transports.weights.m2n.plan import TransferGeometry
 from prime_rl.transports.weights.m2n.profile import UpdateProfile, stage
 from prime_rl.transports.weights.m2n.receiver import copy_sources, receive_candidates, replay_source
 from prime_rl.transports.weights.m2n.session import M2NSession
 from prime_rl.transports.weights.nixl.graph import RecordedCopy
+from prime_rl.utils.pathing import get_step_path
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -129,7 +132,7 @@ class GeneratorLoader:
 
 
 class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
-    _m2n_config: tuple[str, int, int, int, int, str] | None = None
+    _m2n_config: tuple[str, int, int, int, int, str, str] | None = None
 
     def liveness_probe(self) -> None:
         return None
@@ -142,11 +145,15 @@ class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
         inference_world_size: int,
         timeout: int,
         session_id: str = "default",
+        *,
+        control_dir: str,
     ) -> None:
         # One arena requires serial installation; the MX client otherwise defaults to two groups.
         os.environ.setdefault("MX_NCCL_REFIT_PIPELINE_DEPTH", "1")
         GeneratorLoader._require_serial_pipeline()
-        config = (host, port, rank_offset, inference_world_size, timeout, session_id)
+        if not Path(control_dir).is_absolute():
+            raise ValueError("M2N control directory must be an absolute shared path")
+        config = (host, port, rank_offset, inference_world_size, timeout, session_id, control_dir)
         if self._m2n_config is not None:
             if self._m2n_config != config:
                 raise RuntimeError("Restart inference workers before changing M2N membership")
@@ -160,6 +167,7 @@ class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
         self.m2n_server_url = f"{host}:{port}"
         self.m2n_session_id = session_id
         self.m2n_timeout = timeout
+        self.m2n_control_dir = Path(control_dir)
         self.m2n_session: M2NSession | None = None
         self.m2n_failed = False
         self.m2n_version: int | None = None
@@ -197,7 +205,9 @@ class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
                         device=self.device,
                         timeout=self.m2n_timeout,
                     )
-                version, operation = self.m2n_session.start(weight_version)
+                version, operation = self.m2n_session.start(
+                    weight_version, operation_path=get_step_path(self.m2n_control_dir, weight_version) / OPERATION_FILE
+                )
                 for group in range(len(self.m2n_session.groups)):
                     with stage(self.m2n_session.profile, "group_issue_wait_install", group):
                         self.m2n_session.client.update_weights(version, group)
