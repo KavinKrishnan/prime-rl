@@ -191,7 +191,7 @@ def test_m2n_only_resumes_after_success(failed):
     def handle(request):
         calls.append(request.url.path)
         if request.url.path == "/pause":
-            assert request.url.params["clear_cache"] == "true"
+            assert dict(request.url.params) == {"mode": "keep", "clear_cache": "false"}
         if request.url.path == "/update_weights":
             assert json.loads(request.content)["weight_version"] == 17
             if failed:
@@ -215,3 +215,107 @@ def test_m2n_only_resumes_after_success(failed):
 
     asyncio.run(run())
     assert calls == ["/pause", "ack", "/update_weights"] + ([] if failed else ["/resume"])
+
+
+@pytest.mark.parametrize("version", [0, 17], ids=["startup", "warm"])
+@pytest.mark.parametrize("outcome", ["success", "pause-failed", "update-failed", "cancel-pause", "cancel-update"])
+def test_m2n_preserves_pause_gate_and_policy_commit(tmp_path, version, outcome):
+    import json
+
+    from prime_rl.configs.shared import M2NWeightBroadcastConfig
+    from prime_rl.orchestrator.types import Policy
+    from prime_rl.orchestrator.watcher import WeightWatcher
+    from prime_rl.transports.weights.base import RECEIVER_READY_MARKER, SENDER_READY_MARKER
+    from prime_rl.transports.weights.m2n.transport import M2NWeightReceiver
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        paused, updated, resumed = set(), set(), set()
+        block_path = "/update_weights" if outcome == "cancel-update" else "/pause"
+        policy = Policy(version=version - 1)
+
+        async def handle(request):
+            engine, path = request.url.host, request.url.path
+            assert policy.version == version - 1
+            if path == "/pause":
+                assert dict(request.url.params) == {"mode": "keep", "clear_cache": "false"}
+                assert not ready.exists()
+            elif path == "/update_weights":
+                assert len(paused) == 2
+                assert ready.exists()
+                assert json.loads(request.content) == {
+                    "weight_dir": None,
+                    "weight_version": version,
+                    "transport": "nccl_m2n",
+                }
+            elif path == "/resume":
+                assert len(updated) == 2
+                resumed.add(engine)
+                return httpx.Response(200, json={})
+            else:
+                pytest.fail(f"Unexpected endpoint {path}")
+
+            if engine == "engine-b" and path == block_path:
+                entered.set()
+                await release.wait()
+            if engine == "engine-b" and (
+                (path == "/pause" and outcome == "pause-failed")
+                or (path == "/update_weights" and outcome == "update-failed")
+            ):
+                return httpx.Response(400, json={"error": "cannot complete update"})
+            (paused if path == "/pause" else updated).add(engine)
+            return httpx.Response(200, json={})
+
+        admin = AdminPlane(ClientConfig())
+        await admin.aclose()
+        admin.clients = [
+            httpx.AsyncClient(base_url=f"http://{name}", transport=httpx.MockTransport(handle))
+            for name in ("engine-a", "engine-b")
+        ]
+        config = M2NWeightBroadcastConfig(session_id="test-session", inference_world_size=2)
+        receiver = M2NWeightReceiver(tmp_path, config, admin, "test-model")
+        directory = receiver.step_dir(version)
+        directory.mkdir(parents=True)
+        (directory / SENDER_READY_MARKER).touch()
+        ready = directory / RECEIVER_READY_MARKER
+        watcher = WeightWatcher(receiver, policy=policy, observers=[], ckpt_step=version - 1)
+        operation = watcher.sync_startup(version, timeout=1) if version == 0 else watcher.apply_policy_update(version)
+        task = asyncio.create_task(operation)
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            assert ready.exists() is (block_path == "/update_weights")
+            assert not resumed
+            if outcome.startswith("cancel-"):
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                release.set()
+                if outcome == "success":
+                    await asyncio.wait_for(task, timeout=1)
+                else:
+                    with pytest.raises(httpx.HTTPStatusError):
+                        await asyncio.wait_for(task, timeout=1)
+
+            if outcome == "success":
+                assert policy.version == version
+                assert len(paused) == len(updated) == len(resumed) == 2
+                assert ready.exists()
+                if version > 0:
+                    await watcher.apply_policy_update(version)
+                    assert watcher.update_count == 1
+            else:
+                assert policy.version == version - 1
+                assert watcher.update_count == 0
+                assert not resumed
+                if "pause" in outcome:
+                    assert not ready.exists()
+                    assert not updated
+                else:
+                    assert ready.exists()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await admin.aclose()
+
+    asyncio.run(run())

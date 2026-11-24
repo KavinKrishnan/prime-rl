@@ -199,9 +199,7 @@ class AdminPlane:
         weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
 
         lifecycle_start = time.perf_counter()
-        pause_times = await _pause_engines(
-            self.clients, step=step, roles=self.roles, clear_cache=transport == "nccl_m2n"
-        )
+        pause_times = await _pause_engines(self.clients, step=step, roles=self.roles)
         succeeded = False
         try:
             if on_paused is not None:

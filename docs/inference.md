@@ -114,9 +114,15 @@ and creates no files when disabled. These stage timings exclude bootstrap,
 pre-broadcast trainer drain, filesystem handshake, and HTTP pause/resume; they are
 not the full framework broadcast time. Enabled instrumentation adds overhead.
 
-PrimeRL pauses inference and clears cached KV state before acknowledging the trainer.
-Paused requests recompute their context after resuming with the new weights. Every participant
-uses the offered policy version, and the update returns only after ModelExpress
+PrimeRL pauses inference and waits for the device to become idle before acknowledging
+the trainer. Like native NIXL, it preserves paused requests and their existing KV
+state. After the update, those requests continue with the new weights and the
+context already computed; their context is not recomputed with the new weights.
+Newly sampled tokens carry the updated weight-version label. Policy-sourced requests
+use a cache salt based on their group's starting policy version to separate reusable
+prefixes; the salt does not invalidate an existing request's KV state.
+
+Every participant uses the offered policy version, and the update returns only after ModelExpress
 records all participants' success. A failed update leaves inference paused;
 restart the workers with a new session ID before retrying. Installation is
 layerwise, so failure can leave a partially updated model. Process supervision
