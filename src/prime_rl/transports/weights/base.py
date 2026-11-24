@@ -91,14 +91,18 @@ class WeightSender(ABC):
         last_log = start
         while not ready_file.exists():
             now = time.monotonic()
-            if now - start > self.timeout:
+            elapsed = now - start
+            if elapsed >= self.timeout:
                 raise TimeoutError(f"No receiver joined the broadcast within {self.timeout}s ({ready_file})")
             if now - last_log > 60:
                 # A busy consumer (e.g. an evals process mid-epoch) can lag legitimately;
                 # raise weight_broadcast.timeout if this trips on long eval epochs.
                 self.logger.warning(f"Still waiting for the broadcast receiver after {now - start:.0f}s")
                 last_log = now
-            time.sleep(0.1)
+            # Only the master polls. Notice short handshakes promptly without
+            # sustained fast polling while an evaluator or failed receiver lags.
+            interval = 0.005 if elapsed < 1 else 0.1
+            time.sleep(min(interval, self.timeout - elapsed))
         self.logger.debug("Receiver ready, starting the transfer")
 
     @abstractmethod
