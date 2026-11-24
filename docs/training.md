@@ -441,6 +441,13 @@ sender cleanup. It adds no CUDA synchronization or collective. `time/broadcast_w
 and remains the local duration on global trainer rank 0, not a maximum across trainer ranks. The diagnostic's
 per-rank records expose arrival skew that the rank-0 metric cannot show.
 
+Separate `pre_broadcast` spans measure `optimizer.step()`, `optimizer.zero_grad()` and `scheduler.step()` before
+that timer starts. They are excluded from every broadcast total. These are host-call envelopes; optimizer internals,
+including CPU offload, remain opaque. A failed optimizer call propagates normally and produces no completed broadcast
+record. The broadcast-entry timestamp is the unchanged timer start. No synchronization is added to align ranks.
+CPU affinity, Torch thread counts and the selected thread environment settings are sampled once per process after
+its first measured broadcast, then reused as diagnostic metadata. They describe that sample, not a per-update audit.
+
 After the run, validate every requested rank and update before using the summaries:
 
 ```bash

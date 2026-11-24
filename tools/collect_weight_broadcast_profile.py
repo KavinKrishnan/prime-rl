@@ -11,6 +11,7 @@ from pathlib import Path
 
 MARKER = "WEIGHT_BROADCAST_PROFILE_JSON"
 TOP_LEVEL = ["cuda_drain", "cache_release", "sender.broadcast"]
+PRE_BROADCAST = ["optimizer.step", "optimizer.zero_grad", "scheduler.step"]
 MASTER_STAGES = [
     "sender.reset_step",
     "sender.publish_ready",
@@ -49,7 +50,7 @@ def interval(item):
 
 
 def validate_record(record, ranks, expected_versions, transport, run_id):
-    require(record.get("schema_version") == 1, "unsupported schema")
+    require(record.get("schema_version") == 2, "unsupported schema")
     require(record.get("component") == "integration.trainer_broadcast", "wrong component")
     require(record.get("role") == "trainer", "wrong role")
     require(record.get("clock") == "time.perf_counter", "wrong clock")
@@ -61,6 +62,25 @@ def validate_record(record, ranks, expected_versions, transport, run_id):
     require(isinstance(record.get("hostname"), str) and record["hostname"], "missing hostname")
     require(type(record.get("pid")) is int and record["pid"] > 0, "invalid process identity")
     interval(record)
+    require(record.get("broadcast_entry_s") == record["start_s"], "broadcast entry differs from timer start")
+    preparation = record.get("pre_broadcast_spans")
+    require(isinstance(preparation, list), "missing pre-broadcast spans")
+    require([span.get("name") for span in preparation] == PRE_BROADCAST, "missing or reordered pre-broadcast stages")
+    previous_end = None
+    for span in preparation:
+        interval(span)
+        require(span["end_s"] <= record["start_s"], "pre-broadcast span overlaps broadcast")
+        require(previous_end is None or previous_end <= span["start_s"], "overlapping pre-broadcast stages")
+        previous_end = span["end_s"]
+    metadata = record.get("process_metadata")
+    require(isinstance(metadata, dict) and metadata.get("pid") == record["pid"], "missing process metadata")
+    affinity = metadata.get("cpu_affinity")
+    require(isinstance(affinity, list) and affinity, "missing CPU affinity")
+    require(all(type(cpu) is int and cpu >= 0 for cpu in affinity), "invalid CPU affinity")
+    require(affinity == sorted(set(affinity)), "invalid CPU affinity order")
+    for key in ("torch_num_threads", "torch_num_interop_threads"):
+        require(type(metadata.get(key)) is int and metadata[key] > 0, "invalid CPU thread count")
+    require(metadata.get("sampled_once_after_broadcast") is True, "invalid metadata sampling scope")
     spans = record.get("spans")
     require(isinstance(spans, list), "missing spans")
     children = defaultdict(list)
@@ -116,6 +136,8 @@ def collect(logs, output, *, ranks, expected_versions, warm_versions, transport,
                 values[version, "integration.trainer_rank0_broadcast"].append(record["duration_s"])
             for span in record["spans"]:
                 values[version, span["name"]].append(span["duration_s"])
+            for span in record["pre_broadcast_spans"]:
+                values[version, "pre_broadcast." + span["name"]].append(span["duration_s"])
         sources.append(dict(path=str(path.resolve()), bytes=len(data), sha256=hashlib.sha256(data).hexdigest()))
     require(
         identities == {(rank, version) for rank in range(ranks) for version in expected_versions},
@@ -160,6 +182,9 @@ def collect(logs, output, *, ranks, expected_versions, warm_versions, transport,
             "Existing time/broadcast_weights is rank 0, not maximum-rank duration",
             "Nested stages and independently aggregated rank statistics are nonadditive",
             "CUDA drain and transport wait include dependencies; neither is pure wire time",
+            "pre_broadcast stages are excluded from time/broadcast_weights and all broadcast totals",
+            "Optimizer timing is an opaque host call; no attribution to internal offload or individual kernels",
+            "CPU affinity and thread settings are sampled once after the first broadcast, not each update",
         ],
     )
     (output / "validation.json").write_text(json.dumps(validation, indent=2) + "\n")

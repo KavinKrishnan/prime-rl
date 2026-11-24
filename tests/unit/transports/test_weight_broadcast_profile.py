@@ -30,7 +30,17 @@ def training_broadcast_block(namespace):
     test = ast.dump(ast.parse("weight_sender is None", mode="eval").body)
     matches = [node for node in ast.walk(tree) if isinstance(node, ast.If) and ast.dump(node.test) == test]
     assert len(matches) == 1
-    body = copy.deepcopy(matches[0].orelse)
+    parents = [
+        node for node in ast.walk(tree) if isinstance(getattr(node, "body", None), list) and matches[0] in node.body
+    ]
+    assert len(parents) == 1
+    statements = parents[0].body
+    first = next(
+        index
+        for index, node in enumerate(statements)
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "preparation" for t in node.targets)
+    )
+    body = copy.deepcopy(statements[first : statements.index(matches[0])]) + copy.deepcopy(matches[0].orelse)
     body.append(ast.Return(value=ast.Name(id="broadcast_weights_time", ctx=ast.Load())))
     function = ast.FunctionDef(
         name="run_broadcast",
@@ -102,6 +112,15 @@ def execute_update(
         model=expected_model,
         broadcast_profile=timing.broadcast_profile,
         broadcast_stage=timing.broadcast_stage,
+        pre_broadcast_spans=timing.pre_broadcast_spans,
+        pre_broadcast_stage=timing.pre_broadcast_stage,
+        optimizer=SimpleNamespace(
+            step=lambda: action("optimizer.step"),
+            zero_grad=lambda: action("optimizer.zero_grad"),
+            param_groups=[{"lr": 0.01}],
+        ),
+        scheduler=SimpleNamespace(step=lambda: action("scheduler.step")),
+        forward_backward_start_time=clock[0],
     )
     return training_broadcast_block(namespace), events
 
@@ -117,7 +136,7 @@ def records(directory):
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("transport", ["nccl_m2n", "nixl"])
 def test_actual_broadcast_call_order_and_elapsed_are_unchanged(monkeypatch, tmp_path, collector, rank, transport):
-    expected = ["cuda_drain", "cache_release"]
+    expected = ["optimizer.step", "optimizer.zero_grad", "scheduler.step", "cuda_drain", "cache_release"]
     if rank == 0:
         expected.append("receiver_ack")
     expected.extend(["store_wait", "transport"])
@@ -134,10 +153,36 @@ def test_actual_broadcast_call_order_and_elapsed_are_unchanged(monkeypatch, tmp_
             [record] = records(directory)
             assert record["duration_s"] == elapsed
             assert record["end_s"] == record["start_s"] + elapsed
+            assert record["broadcast_entry_s"] == record["start_s"] == 100.375
+            assert [span["name"] for span in record["pre_broadcast_spans"]] == collector.PRE_BROADCAST
+            assert sum(span["duration_s"] for span in record["pre_broadcast_spans"]) == 0.375
             collector.validate_record(record, 2, {1}, transport, directory.name)
         else:
             assert not (directory / "profiles").exists()
-    assert results[0] == results[1] == len(expected) * 0.125
+    assert results[0] == results[1] == (len(expected) - 3) * 0.125
+
+
+@pytest.mark.parametrize("failure_stage", ["optimizer.step", "optimizer.zero_grad", "scheduler.step"])
+def test_pre_broadcast_failure_never_enters_broadcast(monkeypatch, tmp_path, failure_stage):
+    failure = RuntimeError("original optimizer failure")
+    run, events = execute_update(monkeypatch, tmp_path, failure=failure, failure_stage=failure_stage)
+    with pytest.raises(RuntimeError) as raised:
+        run()
+    assert raised.value is failure and events[-1] == failure_stage
+    assert "cuda_drain" not in events and not records(tmp_path)
+
+
+def test_process_metadata_sampled_once_after_timer(monkeypatch, tmp_path):
+    timing.process_metadata.cache_clear()
+    calls = []
+    monkeypatch.setattr(timing.os, "sched_getaffinity", lambda _: calls.append("affinity") or {3, 1})
+    for version in (1, 2):
+        run, events = execute_update(monkeypatch, tmp_path, version=version)
+        assert not calls if version == 1 else calls == ["affinity"]
+        assert run() == 0.75
+        assert events[-1] == "cleanup" and calls == ["affinity"]
+    assert all(record["process_metadata"]["cpu_affinity"] == [1, 3] for record in records(tmp_path))
+    timing.process_metadata.cache_clear()
 
 
 def test_elapsed_expression_stays_at_original_boundary():
@@ -269,6 +314,7 @@ def test_collector_handles_full_trainer_cohort(collector, complete_cohort, tmp_p
         for version in range(1, 14):
             row = copy.deepcopy(prototype)
             row.update(rank=rank, version=version, hostname=f"host-{rank // 8}", pid=rank + 100)
+            row["process_metadata"]["pid"] = row["pid"]
             rows.append(timing.MARKER + " " + json.dumps(row) + "\n")
         (logs / f"{rank}.broadcast.log").write_text("".join(rows))
     result = collector.collect(
@@ -304,12 +350,30 @@ def test_collector_handles_full_trainer_cohort(collector, complete_cohort, tmp_p
         "unexpected_version",
         "unexpected_rank",
         "wrong_clock",
+        "missing_pre_stage",
+        "pre_overlap",
+        "pre_after_entry",
+        "bad_cpu_metadata",
+        "bad_entry",
     ],
 )
 def test_collector_rejects_incomplete_or_malformed_evidence(collector, complete_cohort, tmp_path, case):
     _, rows = complete_cohort
     record = rows[0]
-    if case == "missing_rank":
+    if case == "missing_pre_stage":
+        record["pre_broadcast_spans"].pop()
+    elif case == "pre_overlap":
+        record["pre_broadcast_spans"][1] = copy.deepcopy(record["pre_broadcast_spans"][0])
+        record["pre_broadcast_spans"][1]["name"] = "optimizer.zero_grad"
+    elif case == "pre_after_entry":
+        span = record["pre_broadcast_spans"][-1]
+        span["end_s"] = record["start_s"] + 1
+        span["duration_s"] = span["end_s"] - span["start_s"]
+    elif case == "bad_cpu_metadata":
+        record["process_metadata"]["torch_num_threads"] = 0
+    elif case == "bad_entry":
+        record["broadcast_entry_s"] += 1
+    elif case == "missing_rank":
         rows = [row for row in rows if row["rank"] == 0]
     elif case == "missing_update":
         rows = [row for row in rows if row["version"] == 1]

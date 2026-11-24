@@ -10,7 +10,12 @@ from datetime import timedelta
 # ruff: noqa: I001
 
 from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
-from prime_rl.transports.weights.profile import broadcast_profile, broadcast_stage
+from prime_rl.transports.weights.profile import (
+    broadcast_profile,
+    broadcast_stage,
+    pre_broadcast_spans,
+    pre_broadcast_stage,
+)
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import numpy as np
 import torch
@@ -638,11 +643,15 @@ def train(config: TrainerConfig):
             grad_norm = clip_grad_norm_(gradient_manager, model, config.optim.max_norm)
 
         # Update the model parameters
-        optimizer.step()
-        optimizer.zero_grad()
+        preparation = pre_broadcast_spans(weight_sender is not None)
+        with pre_broadcast_stage(preparation, "optimizer.step"):
+            optimizer.step()
+        with pre_broadcast_stage(preparation, "optimizer.zero_grad"):
+            optimizer.zero_grad()
 
         # Update learning rate scheduler
-        scheduler.step()
+        with pre_broadcast_stage(preparation, "scheduler.step"):
+            scheduler.step()
 
         current_lr = optimizer.param_groups[0]["lr"]
         forward_backward_time = time.perf_counter() - forward_backward_start_time
@@ -660,6 +669,7 @@ def train(config: TrainerConfig):
                 version=progress.step,
                 started=broadcast_weights_start_time,
                 output_dir=config.output_dir,
+                preparation=preparation,
             ) as broadcast_timing:
                 # The per-layer gather + fp8 conversion peaks ~50 GiB above the
                 # resident weights; release cached blocks (incl. offload-stream
