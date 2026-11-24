@@ -11,6 +11,7 @@ import torch.nn as nn
 from prime_rl.configs.shared import WeightBroadcastConfig
 from prime_rl.orchestrator.clients import AdminPlane
 from prime_rl.trainer.world import get_world, wait_for_master
+from prime_rl.transports.weights.profile import broadcast_stage
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_broadcast_dir, get_step_path
 
@@ -58,16 +59,23 @@ class WeightSender(ABC):
         if self.world.is_master:
             # Reset per attempt so a re-broadcast (e.g. on resume) never trips
             # the consumer or the trainer on stale markers of a previous run.
-            shutil.rmtree(step_dir, ignore_errors=True)
-            step_dir.mkdir(parents=True)
-            (step_dir / SENDER_READY_MARKER).touch()
-            self._wait_for_receiver_ready(step_dir)
-            (step_dir / STARTED_MARKER).touch()
-        wait_for_master(f"weight_broadcast/{step}", self.timeout)
-        self._broadcast(model, step, step_dir)
+            with broadcast_stage("sender.reset_step"):
+                shutil.rmtree(step_dir, ignore_errors=True)
+                step_dir.mkdir(parents=True)
+            with broadcast_stage("sender.publish_ready"):
+                (step_dir / SENDER_READY_MARKER).touch()
+            with broadcast_stage("sender.wait_receiver_ready"):
+                self._wait_for_receiver_ready(step_dir)
+            with broadcast_stage("sender.publish_started"):
+                (step_dir / STARTED_MARKER).touch()
+        with broadcast_stage("sender.wait_master"):
+            wait_for_master(f"weight_broadcast/{step}", self.timeout)
+        with broadcast_stage("sender.transport"):
+            self._broadcast(model, step, step_dir)
         if self.world.is_master:
-            (step_dir / FINISHED_MARKER).touch()
-            self._clean(step)
+            with broadcast_stage("sender.finish_cleanup"):
+                (step_dir / FINISHED_MARKER).touch()
+                self._clean(step)
             self.logger.debug(f"Broadcasted weights for step {step} in {time.perf_counter() - start_time:.2f}s")
 
     def step_dir(self, step: int) -> Path:

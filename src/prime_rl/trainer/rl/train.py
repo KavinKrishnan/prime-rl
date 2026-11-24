@@ -10,6 +10,7 @@ from datetime import timedelta
 # ruff: noqa: I001
 
 from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
+from prime_rl.transports.weights.profile import broadcast_profile, broadcast_stage
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import numpy as np
 import torch
@@ -652,17 +653,30 @@ def train(config: TrainerConfig):
             broadcast_weights_time = 0
         else:
             broadcast_weights_start_time = time.perf_counter()
-            # The per-layer gather + fp8 conversion peaks ~50 GiB above the
-            # resident weights; release cached blocks (incl. offload-stream
-            # pools) so the broadcast gets the full headroom. Drain all
-            # pending work first: empty_cache returns blocks to the driver,
-            # so a still-running kernel holding a cached block (e.g. the
-            # optimizer step's tail) faults with an illegal memory access
-            # once its block is freed under it.
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
-            weight_sender.broadcast(model, step=progress.step)
-            broadcast_weights_time = time.perf_counter() - broadcast_weights_start_time
+            with broadcast_profile(
+                run_id=config.output_dir.name,
+                transport=config.weight_broadcast.type,
+                rank=world.rank,
+                version=progress.step,
+                started=broadcast_weights_start_time,
+                output_dir=config.output_dir,
+            ) as broadcast_timing:
+                # The per-layer gather + fp8 conversion peaks ~50 GiB above the
+                # resident weights; release cached blocks (incl. offload-stream
+                # pools) so the broadcast gets the full headroom. Drain all
+                # pending work first: empty_cache returns blocks to the driver,
+                # so a still-running kernel holding a cached block (e.g. the
+                # optimizer step's tail) faults with an illegal memory access
+                # once its block is freed under it.
+                with broadcast_stage("cuda_drain"):
+                    torch.cuda.synchronize()
+                with broadcast_stage("cache_release"):
+                    torch.cuda.empty_cache()
+                with broadcast_stage("sender.broadcast"):
+                    weight_sender.broadcast(model, step=progress.step)
+                broadcast_weights_time = time.perf_counter() - broadcast_weights_start_time
+                if broadcast_timing is not None:
+                    broadcast_timing.finish(broadcast_weights_time)
 
         # Checkpoint the step we just finished (model = policy v{progress.step}).
         if (

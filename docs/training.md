@@ -427,6 +427,38 @@ A coding agent on the same machine can drive the open dashboard: `POST /api/view
 
 Monitors receive the run's metrics and episodes. The file and Prime monitors are on by default; W&B is opt-in.
 
+### Weight broadcast diagnostics
+
+Set `PRIMERL_WEIGHT_BROADCAST_PROFILE=1` to record each trainer rank's host timings for normal RL weight updates.
+Profiling is off by default. Records go to `<trainer output_dir>/logs/framework-profile/`; set
+`PRIMERL_WEIGHT_BROADCAST_PROFILE_DIR` to use a separate shared directory. Startup broadcasts are outside this
+diagnostic scope. Each process writes its own file after the existing broadcast timer stops.
+
+The diagnostic measures the existing CUDA drain, cache release, sender handshake, store wait, transport call and
+sender cleanup. It adds no CUDA synchronization or collective. `time/broadcast_weights` keeps its existing boundary
+and remains the local duration on global trainer rank 0, not a maximum across trainer ranks. The diagnostic's
+per-rank records expose arrival skew that the rank-0 metric cannot show.
+
+After the run, validate every requested rank and update before using the summaries:
+
+```bash
+uv run python tools/collect_weight_broadcast_profile.py \
+  /path/to/framework-profile /path/to/new-summary \
+  --ranks 256 --versions 1-13 --warm-versions 4-13 \
+  --transport nccl_m2n --run-id <trainer-output-directory-name>
+```
+
+The collector rejects missing, duplicate, failed or malformed records. It writes per-update rank statistics,
+warm min/median/P95/max summaries, input hashes and validation metadata. Parent spans include their children;
+independent rank maxima and nested stages are not additive. Compare local durations, or arrival timestamps within
+the same host's clock domain. Do not subtract raw clocks from different hosts. CUDA drain and transport waits include
+dependencies and must not be labeled pure network time.
+
+For native NIXL, the full receiver duration includes waiting for the policy-ready notification before the HTTP
+pause/update/resume lifecycle. M2N acknowledges readiness from the paused callback and waits for its operation
+reference inside that lifecycle. A policy-ready notification does not mean every group's sources have been staged.
+Keep full receiver time, HTTP lifecycle time and trainer broadcast time separate when comparing transports.
+
 ### File
 
 The file monitor writes the run's metrics (`metrics.jsonl`) and trace stream under `<run_dir>/monitors/file/`, and feeds the local [dashboard](#dashboard). Turn it off with `--no-monitors.file`.
