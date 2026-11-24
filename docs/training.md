@@ -433,6 +433,8 @@ Set `PRIMERL_WEIGHT_BROADCAST_PROFILE=1` to record each trainer rank's host timi
 Profiling is off by default. Records go to `<trainer output_dir>/logs/framework-profile/`; set
 `PRIMERL_WEIGHT_BROADCAST_PROFILE_DIR` to use a separate shared directory. Startup broadcasts are outside this
 diagnostic scope. Each process writes its own file after the existing broadcast timer stops.
+Recording adds host-clock and bookkeeping overhead, and writing the buffered file can delay the next training step
+even though that output is outside the broadcast timer. Use the same profiling setting in both comparison arms.
 
 The diagnostic measures the existing CUDA drain, cache release, sender handshake, store wait, transport call and
 sender cleanup. It adds no CUDA synchronization or collective. `time/broadcast_weights` keeps its existing boundary
