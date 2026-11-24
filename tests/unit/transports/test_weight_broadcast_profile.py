@@ -43,7 +43,17 @@ def training_broadcast_block(namespace):
     return namespace["run_broadcast"]
 
 
-def execute_update(monkeypatch, directory, *, rank=0, version=1, enabled=True, failure=None):
+def execute_update(
+    monkeypatch,
+    directory,
+    *,
+    rank=0,
+    version=1,
+    enabled=True,
+    failure=None,
+    failure_stage="transport",
+    transport="nccl_m2n",
+):
     events, clock = [], [100.0]
     world = SimpleNamespace(rank=rank, is_master=rank == 0)
     monkeypatch.setattr(base, "get_world", lambda: world)
@@ -54,7 +64,7 @@ def execute_update(monkeypatch, directory, *, rank=0, version=1, enabled=True, f
     def action(name):
         events.append(name)
         clock[0] += 0.125
-        if failure is not None and name == "transport":
+        if failure is not None and name == failure_stage:
             raise failure
 
     def wait_master(key, timeout):
@@ -86,7 +96,7 @@ def execute_update(monkeypatch, directory, *, rank=0, version=1, enabled=True, f
             cuda=SimpleNamespace(synchronize=lambda: action("cuda_drain"), empty_cache=lambda: action("cache_release"))
         ),
         weight_sender=sender,
-        config=SimpleNamespace(output_dir=directory, weight_broadcast=SimpleNamespace(type="nccl_m2n")),
+        config=SimpleNamespace(output_dir=directory, weight_broadcast=SimpleNamespace(type=transport)),
         world=world,
         progress=SimpleNamespace(step=version),
         model=expected_model,
@@ -105,7 +115,8 @@ def records(directory):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_actual_broadcast_call_order_and_elapsed_are_unchanged(monkeypatch, tmp_path, collector, rank):
+@pytest.mark.parametrize("transport", ["nccl_m2n", "nixl"])
+def test_actual_broadcast_call_order_and_elapsed_are_unchanged(monkeypatch, tmp_path, collector, rank, transport):
     expected = ["cuda_drain", "cache_release"]
     if rank == 0:
         expected.append("receiver_ack")
@@ -115,7 +126,7 @@ def test_actual_broadcast_call_order_and_elapsed_are_unchanged(monkeypatch, tmp_
     results = []
     for enabled in (False, True):
         directory = tmp_path / str(enabled)
-        run, events = execute_update(monkeypatch, directory, rank=rank, enabled=enabled)
+        run, events = execute_update(monkeypatch, directory, rank=rank, enabled=enabled, transport=transport)
         elapsed = run()
         assert events == expected
         results.append(elapsed)
@@ -123,7 +134,7 @@ def test_actual_broadcast_call_order_and_elapsed_are_unchanged(monkeypatch, tmp_
             [record] = records(directory)
             assert record["duration_s"] == elapsed
             assert record["end_s"] == record["start_s"] + elapsed
-            collector.validate_record(record, 2, {1}, "nccl_m2n", directory.name)
+            collector.validate_record(record, 2, {1}, transport, directory.name)
         else:
             assert not (directory / "profiles").exists()
     assert results[0] == results[1] == len(expected) * 0.125
@@ -167,13 +178,14 @@ def test_default_is_off_and_does_not_create_output(monkeypatch, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_failed_transport_closes_spans_and_preserves_original_exception(monkeypatch, tmp_path):
-    failure = RuntimeError("original transport failure")
-    run, events = execute_update(monkeypatch, tmp_path, failure=failure)
+@pytest.mark.parametrize("failure_stage", ["cuda_drain", "cache_release", "receiver_ack", "store_wait", "transport"])
+def test_failed_action_closes_spans_and_preserves_original_exception(monkeypatch, tmp_path, failure_stage):
+    failure = RuntimeError("original failure")
+    run, events = execute_update(monkeypatch, tmp_path, failure=failure, failure_stage=failure_stage)
     with pytest.raises(RuntimeError) as raised:
         run()
     assert raised.value is failure
-    assert events[-1] == "transport" and "cleanup" not in events
+    assert events[-1] == failure_stage and "cleanup" not in events
     [record] = records(tmp_path)
     assert record["status"] == "failed"
     assert all("end_s" in span for span in record["spans"])
