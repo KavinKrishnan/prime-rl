@@ -228,8 +228,9 @@ def test_setup_client_preserves_chat_client_defaults():
     )
 
 
+@pytest.mark.parametrize("transport", ["nixl", "nccl_m2n"])
 @pytest.mark.parametrize("failed", [False, True])
-def test_m2n_only_resumes_after_success(failed):
+def test_refit_only_resumes_after_success(transport, failed):
     import json
 
     import httpx
@@ -254,10 +255,16 @@ def test_m2n_only_resumes_after_success(failed):
             if failed:
                 with pytest.raises(httpx.HTTPStatusError):
                     await admin.update_weights(
-                        None, transport="nccl_m2n", step=17, on_paused=lambda: calls.append("ack")
+                        None, transport=transport, step=17, on_paused=lambda: calls.append("ack")
                     )
+                first_attempt = list(calls)
+                with pytest.raises(RuntimeError, match="restart the inference engines"):
+                    await admin.update_weights(None, transport=transport, step=18)
+                assert calls == first_attempt
+                assert admin.update_times == {}
+                assert admin.update_lifecycle_s is None
             else:
-                await admin.update_weights(None, transport="nccl_m2n", step=17, on_paused=lambda: calls.append("ack"))
+                await admin.update_weights(None, transport=transport, step=17, on_paused=lambda: calls.append("ack"))
         finally:
             await admin.aclose()
 

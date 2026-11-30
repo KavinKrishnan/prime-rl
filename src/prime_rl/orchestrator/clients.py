@@ -126,6 +126,7 @@ class AdminPlane:
     def __init__(self, client_config: ClientConfig, roles: list[str | None] | None = None):
         self.clients = setup_admin_clients(client_config)
         self.roles = roles
+        self._update_state_uncertain = False
         # When admin URLs bypass a router, also health-check the client-facing
         # (router) endpoint - it only starts serving once its workers are healthy.
         self._router_clients = (
@@ -196,26 +197,28 @@ class AdminPlane:
         on_paused: Callable[[], None] | None = None,
     ) -> None:
         """Update every inference engine through its configured weight transport."""
+        if self._update_state_uncertain:
+            raise RuntimeError("A weight update is incomplete; restart the inference engines before another update")
         weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
-
+        self.update_times = {}
+        self.update_lifecycle_s = None
+        # A failed or cancelled update can leave live weights partially installed.
+        # Only completion on every engine permits resume and another update.
+        self._update_state_uncertain = True
         lifecycle_start = time.perf_counter()
         pause_times = await _pause_engines(self.clients, step=step, roles=self.roles)
-        succeeded = False
-        try:
-            if on_paused is not None:
-                on_paused()
-            transfer_times = await _post_all(
-                self.clients,
-                "/update_weights",
-                json={"weight_dir": weight_dir_posix, "weight_version": step, "transport": transport},
-                timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
-            )
-            succeeded = True
-        finally:
-            if succeeded or transport != "nccl_m2n":
-                resume_times = await _resume_engines(self.clients)
+        if on_paused is not None:
+            on_paused()
+        transfer_times = await _post_all(
+            self.clients,
+            "/update_weights",
+            json={"weight_dir": weight_dir_posix, "weight_version": step, "transport": transport},
+            timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
+        )
+        resume_times = await _resume_engines(self.clients)
         self.update_lifecycle_s = time.perf_counter() - lifecycle_start
         self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
+        self._update_state_uncertain = False
 
     async def aclose(self) -> None:
         for client in self.clients + self._router_clients:

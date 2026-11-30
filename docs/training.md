@@ -468,6 +468,12 @@ pause/update/resume lifecycle. M2N acknowledges readiness from the paused callba
 reference inside that lifecycle. A policy-ready notification does not mean every group's sources have been staged.
 Keep full receiver time, HTTP lifecycle time and trainer broadcast time separate when comparing transports.
 
+All vLLM weight transports resume generation only after every engine completes its update.
+A failed or cancelled pause, update, or resume leaves the admin plane in an uncertain state;
+it rejects further updates. Restart the inference engines and create a new admin plane before
+retrying. The transfer may already have changed live model buffers, so retrying the same
+update or merely resuming generation is not a recovery procedure.
+
 ### File
 
 The file monitor writes the run's metrics (`metrics.jsonl`) and trace stream under `<run_dir>/monitors/file/`, and feeds the local [dashboard](#dashboard). Turn it off with `--no-monitors.file`.
