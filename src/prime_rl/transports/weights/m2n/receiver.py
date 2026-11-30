@@ -62,7 +62,9 @@ def copy_sources(
         if axis:
             if rank is None:
                 raise ValueError("M2N non-leading source replay requires the receiver rank")
-            plan = shard_replay(tensor.shape, dtype, copy.ops, axis, rank, geometry.inference_world_size)
+            plan = shard_replay(
+                tensor.shape, dtype, copy.ops, axis, geometry.replica_rank(rank), geometry.replica_world_size
+            )
             if plan is None:
                 raise ValueError(f"Recorded loader read does not match the agreed receiver shard for {tensor.name}")
         else:
@@ -74,8 +76,8 @@ def copy_sources(
 def receive_candidates(
     geometry: TransferGeometry, copies: list[RecordedCopy], sources: list[TensorReplayPlan], rank: int
 ) -> dict[str, int]:
-    if not 0 <= rank < geometry.inference_world_size:
-        raise ValueError("M2N receiver rank is outside the inference mesh")
+    local_rank = geometry.replica_rank(rank)
+    width = geometry.replica_world_size
     by_name: dict[str, list[TensorReplayPlan]] = {}
     for copy, source in zip(copies, sources, strict=True):
         by_name.setdefault(copy.source_name, []).append(source)
@@ -88,25 +90,22 @@ def receive_candidates(
             continue
         if (
             tensor.shape
-            and tensor.shape[0] % geometry.inference_world_size == 0
-            and leading_destination(tensor.source.global_shape, geometry.inference_world_size) is not None
+            and tensor.shape[0] % width == 0
+            and leading_destination(tensor.source.global_shape, width) is not None
         ):
-            size = prod(tensor.shape) // geometry.inference_world_size
-            start, end = rank * size, (rank + 1) * size
+            size = prod(tensor.shape) // width
+            start, end = local_rank * size, (local_rank + 1) * size
             if all(
                 start <= view.source_offset and view.source_offset + prod(view.source_shape) <= end
                 for view in by_name[tensor.name]
             ):
                 candidates[tensor.name] = 0
                 continue
-        if tensor.source.global_shape != tensor.shape or geometry.inference_world_size <= 1:
+        if tensor.source.global_shape != tensor.shape or width <= 1:
             continue
         for axis in range(1, len(tensor.shape)):
             if all(
-                shard_replay(
-                    tensor.shape, getattr(torch, tensor.dtype), copy.ops, axis, rank, geometry.inference_world_size
-                )
-                is not None
+                shard_replay(tensor.shape, getattr(torch, tensor.dtype), copy.ops, axis, local_rank, width) is not None
                 for copy in copies_by_name[tensor.name]
             ):
                 candidates[tensor.name] = axis

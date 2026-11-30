@@ -41,6 +41,7 @@ class M2NWeightSender(WeightSender):
                 keep_in_fp32=model.keep_in_fp32_for_weight_transfer,
                 aliases=parameter_aliases(model),
                 receive_buffer_bytes=self.config.receive_buffer_bytes,
+                inference_replica_count=self.config.inference_replica_count,
             )
             encoded = [None]
             if self.world.is_master:
@@ -90,6 +91,7 @@ class M2NWeightReceiver(WeightReceiver):
             self.config.inference_world_size,
             self.config.session_id,
             control_dir=str(self.broadcast_dir.resolve()),
+            inference_replica_count=self.config.inference_replica_count,
         )
 
     async def receive(self, step: int) -> None:

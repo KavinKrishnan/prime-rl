@@ -86,11 +86,22 @@ class M2NWeightBroadcastConfig(InMemoryWeightBroadcastConfig):
     """ModelExpress collective rendezvous gRPC port."""
     session_id: str = Field(min_length=1)
     """Unique ID for this run. Use a new ID after restarting workers."""
+    inference_replica_count: int = Field(1, ge=1)
+    """Independent inference servers, each with inference_world_size / inference_replica_count TP workers.
+
+    Each server must use internal DP1 and PP1. All replicas participate in one update.
+    """
     receive_buffer_bytes: int = Field(1024**3, gt=0)
     """Maximum receive arena per inference GPU. Excludes native workspace and loader temporaries.
 
     Each logical group must fit; MX_NCCL_REFIT_PIPELINE_DEPTH must be 1.
     """
+
+    @model_validator(mode="after")
+    def validate_replica_mesh(self):
+        if self.inference_world_size % self.inference_replica_count:
+            raise ValueError("M2N inference workers must divide evenly across replicas")
+        return self
 
 
 WeightBroadcastConfig: TypeAlias = Annotated[

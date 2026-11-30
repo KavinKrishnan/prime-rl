@@ -75,9 +75,20 @@ def test_m2n_requires_explicit_run_identity():
     config = adapter.validate_python({"type": "nccl_m2n", "session_id": "run-17", "inference_world_size": 2})
     assert config.type == "nccl_m2n"
     assert config.inference_world_size == 2
+    assert config.inference_replica_count == 1
     assert config.receive_buffer_bytes == 1024**3
     with pytest.raises(ValidationError):
         adapter.validate_python({"type": "nccl_m2n", "session_id": "run-17", "receive_buffer_bytes": 0})
+    for count in (0, 3):
+        with pytest.raises(ValidationError):
+            adapter.validate_python(
+                {
+                    "type": "nccl_m2n",
+                    "session_id": "run-17",
+                    "inference_world_size": 4,
+                    "inference_replica_count": count,
+                }
+            )
 
 
 def test_geometry_and_staging_preserve_precision_and_source_values():
@@ -327,6 +338,73 @@ def test_noncontiguous_loader_read_can_select_column_shard():
         copy_sources(geometry, [])
 
 
+@pytest.mark.parametrize("replicas", [1, 2, 4])
+@pytest.mark.parametrize("width", [1, 4])
+def test_replica_shards_preserve_payload_and_replay_each_complete_model(replicas, width):
+    tensors = [
+        TensorGeometry("expert", (16, 3, 5), "bfloat16", TensorLayout((4, 4, 15), (2, 4), (1, 0)), "g"),
+        TensorGeometry("norm", (3,), "float32", TensorLayout((3,), (8,), (None,)), "g"),
+    ]
+    geometry = TransferGeometry(8, replicas * width, tensors, inference_replica_count=replicas)
+    copies_by_rank, proposals = [], []
+    for rank in range(geometry.inference_world_size):
+        local_rank = rank % width
+        copies = [
+            RecordedCopy(
+                "expert", (TensorOperation("select", (0, expert)), TensorOperation("t")), None, "w", 0, (5, 3), (3, 1)
+            )
+            for expert in range(local_rank * 16 // width, (local_rank + 1) * 16 // width)
+        ]
+        copies.append(RecordedCopy("norm", (), None, "norm", 0, (3,), (1,)))
+        copies_by_rank.append(copies)
+        proposals.append(receive_candidates(geometry, copies, copy_sources(geometry, copies), rank))
+    agreed = agree_receive_shards(geometry, proposals)
+    assert agreed.receive_shards == ({"expert": 0} if width > 1 else {})
+    assert TransferGeometry.decode(agreed.encode()) == agreed
+    for parameter in agreed.plan().bulk:
+        assert parameter.dst_mesh.ranks() == list(range(8, 8 + replicas * width))
+        assert parameter.dst_mesh.shape == ((width,) if replicas == 1 else (replicas, width))
+        if replicas > 1:
+            assert parameter.dst_placements[0].dim is None
+    layout = receive_buffer_layout(agreed)
+    # Adding replicas changes fan-out, not each worker's tensor payload or arena.
+    assert layout.physical_bytes == 480 // width + 12
+    covered_experts = [set() for _ in range(replicas)]
+    for rank, copies in enumerate(copies_by_rank):
+        arena = torch.empty(layout.arena_bytes, dtype=torch.uint8)
+        buffers = receive_buffer_views(agreed, layout, arena)
+        sources = copy_sources(agreed, copies, rank=rank)
+        for version in range(3):
+            full = {
+                "expert": ((torch.arange(240).reshape(16, 3, 5) + 7 * version) % 127).bfloat16(),
+                "norm": torch.tensor([1.000001, 1.000002, 1.000003]) + version,
+            }
+            expert = full["expert"].chunk(width)[rank % width]
+            buffers["expert"].view_as(expert).copy_(expert)
+            buffers["norm"].copy_(full["norm"])
+            for copy, source in zip(copies, sources, strict=True):
+                buffer = buffers[copy.source_name]
+                start = geometry.replica_rank(rank) * buffer.numel() if copy.source_name == "expert" else 0
+                actual = apply_chain(replay_source(buffer, source, start), source.replay_ops)
+                torch.testing.assert_close(actual, apply_chain(full[copy.source_name], copy.ops), rtol=0, atol=0)
+        covered_experts[rank // width].update(copy.ops[0].args[1] for copy in copies if copy.source_name == "expert")
+    assert covered_experts == [set(range(16)) for _ in range(replicas)]
+    with pytest.raises(ValueError, match="outside the inference mesh"):
+        geometry.replica_rank(geometry.inference_world_size)
+
+
+def test_replica_geometry_rejects_invalid_width_and_three_axis_destinations():
+    tensor = TensorGeometry("expert", (16, 3, 5), "bfloat16", TensorLayout((2, 8, 15), (2, 2), (1, 0)), "g")
+    for world, replicas in ((0, 1), (4, 0), (4, 3)):
+        with pytest.raises(ValueError):
+            TransferGeometry(4, world, [tensor], inference_replica_count=replicas)
+    geometry = TransferGeometry(4, 8, [tensor], receive_shards={"expert": 0}, inference_replica_count=2)
+    with pytest.raises(ValueError, match="only one shard axis"):
+        geometry.plan()
+    with pytest.raises(ValueError, match="only one shard axis"):
+        receive_buffer_layout(geometry)
+
+
 def test_padded_storage_counts_physical_bytes_and_hides_padding_from_replay():
     geometry = TransferGeometry(
         4,
@@ -347,14 +425,15 @@ def test_padded_storage_counts_physical_bytes_and_hides_padding_from_replay():
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("axis", [1, 2])
-def test_nonleading_receiver_shards_replay_exact_current_values(dtype, axis):
+@pytest.mark.parametrize("replicas", [1, 2, 4])
+def test_nonleading_receiver_shards_replay_exact_current_values(dtype, axis, replicas):
     shape, world = (8, 12, 16), 4
     tensor = TensorGeometry("weight", shape, str(dtype).removeprefix("torch."), TensorLayout(shape, (2,), (0,)), "g")
-    geometry = TransferGeometry(2, world, [tensor])
+    geometry = TransferGeometry(2, world * replicas, [tensor], inference_replica_count=replicas)
     copies, proposals = [], []
-    for rank in range(world):
+    for rank in range(world * replicas):
         ops = (
-            TensorOperation("narrow", (axis, rank * shape[axis] // world, shape[axis] // world)),
+            TensorOperation("narrow", (axis, (rank % world) * shape[axis] // world, shape[axis] // world)),
             TensorOperation("transpose", (0, 2)),
             TensorOperation("float"),
             TensorOperation("contiguous"),
@@ -365,16 +444,16 @@ def test_nonleading_receiver_shards_replay_exact_current_values(dtype, axis):
     agreed = agree_receive_shards(geometry, proposals)
     assert agreed.receive_shards == {"weight": axis}
     assert TransferGeometry.decode(agreed.encode()) == agreed
-    assert agreed.plan().bulk[0].dst_placements[0].dim == axis
+    assert agreed.plan().bulk[0].dst_placements[-1].dim == axis
     layout = receive_buffer_layout(agreed)
     assert layout.physical_bytes * world == receive_buffer_layout(geometry).physical_bytes
-    for rank in range(world):
+    for rank in range(world * replicas):
         arena = torch.empty(layout.arena_bytes, dtype=torch.uint8)
         buffer = receive_buffer_views(agreed, layout, arena)["weight"]
         [source] = copy_sources(agreed, copies[rank], rank=rank)
         for version in range(3):
             full = ((torch.arange(8 * 12 * 16).reshape(shape) + version * 7) % 127).to(dtype)
-            buffer.copy_(full.chunk(world, dim=axis)[rank])
+            buffer.copy_(full.chunk(world, dim=axis)[rank % world])
             actual = apply_chain(replay_source(buffer, source, 0), source.replay_ops)
             expected = apply_chain(full, copies[rank][0].ops)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)

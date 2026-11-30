@@ -29,6 +29,23 @@ class TransferGeometry(msgspec.Struct, frozen=True):
     aliases: dict[str, str] = msgspec.field(default_factory=dict)
     receive_buffer_bytes: int = 1024**3
     receive_shards: dict[str, int] = msgspec.field(default_factory=dict)
+    inference_replica_count: int = 1
+
+    def __post_init__(self) -> None:
+        if self.trainer_world_size < 1 or self.inference_world_size < 1:
+            raise ValueError("M2N trainer and inference worker counts must be positive")
+        if self.inference_replica_count < 1 or self.inference_world_size % self.inference_replica_count:
+            raise ValueError("M2N inference workers must divide evenly across replicas")
+
+    @property
+    def replica_world_size(self) -> int:
+        return self.inference_world_size // self.inference_replica_count
+
+    def replica_rank(self, rank: int) -> int:
+        """Map the collective membership rank to the rank used by the engine's loader."""
+        if not 0 <= rank < self.inference_world_size:
+            raise ValueError("M2N receiver rank is outside the inference mesh")
+        return rank % self.replica_world_size
 
     def encode(self) -> bytes:
         return msgspec.msgpack.encode(self)
@@ -71,27 +88,40 @@ class TransferGeometry(msgspec.Struct, frozen=True):
 
     def destination(self, tensor: TensorGeometry) -> TensorLayout:
         if tensor.name not in self.receive_shards:
-            return TensorLayout(tensor.source.global_shape, (self.inference_world_size,), (None,))
+            return self._replicate_destination(
+                TensorLayout(tensor.source.global_shape, (self.replica_world_size,), (None,))
+            )
         if torch.Size(tensor.shape).numel() != torch.Size(tensor.source.global_shape).numel():
             raise ValueError("M2N padded source tensors require a replicated receive region")
         axis = self.receive_shards[tensor.name]
         if type(axis) is not int or not 0 <= axis < len(tensor.shape):
             raise ValueError(f"Invalid M2N receiver shard axis for {tensor.name}: {axis}")
         if axis:
-            if tensor.source.global_shape != tensor.shape or tensor.shape[axis] % self.inference_world_size:
+            if tensor.source.global_shape != tensor.shape or tensor.shape[axis] % self.replica_world_size:
                 raise ValueError(f"M2N cannot represent a non-leading receiver shard for {tensor.name}")
-            return TensorLayout(tensor.shape, (self.inference_world_size,), (axis,))
-        layout = leading_destination(tensor.source.global_shape, self.inference_world_size)
-        if not tensor.shape or tensor.shape[0] % self.inference_world_size or layout is None:
+            return self._replicate_destination(TensorLayout(tensor.shape, (self.replica_world_size,), (axis,)))
+        layout = leading_destination(tensor.source.global_shape, self.replica_world_size)
+        if not tensor.shape or tensor.shape[0] % self.replica_world_size or layout is None:
             raise ValueError(f"M2N cannot represent a contiguous leading receiver shard for {tensor.name}")
-        return layout
+        return self._replicate_destination(layout)
+
+    def _replicate_destination(self, layout: TensorLayout) -> TensorLayout:
+        if self.inference_replica_count == 1:
+            return layout
+        if len(layout.mesh_shape) != 1:
+            raise ValueError("M2N replica destinations support only one shard axis within each replica")
+        return TensorLayout(
+            layout.global_shape,
+            (self.inference_replica_count, *layout.mesh_shape),
+            (None, *layout.shard_dims),
+        )
 
     def receive_shape(self, tensor: TensorGeometry) -> tuple[int, ...]:
         if tensor.name not in self.receive_shards:
             return tensor.shape
         self.destination(tensor)
         shape = list(tensor.shape)
-        shape[self.receive_shards[tensor.name]] //= self.inference_world_size
+        shape[self.receive_shards[tensor.name]] //= self.replica_world_size
         return tuple(shape)
 
     def tensor_table(self) -> TrainerTensorTable:
@@ -145,6 +175,7 @@ class TrainerPublisher:
         keep_in_fp32: Callable[[str], bool],
         aliases: dict[str, str] | None = None,
         receive_buffer_bytes: int = 1024**3,
+        inference_replica_count: int = 1,
     ) -> None:
         import re
 
@@ -174,7 +205,12 @@ class TrainerPublisher:
         if not tensors:
             raise ValueError("M2N requires at least one floating-point weight")
         self.geometry = TransferGeometry(
-            trainer_world_size, inference_world_size, tensors, aliases, receive_buffer_bytes
+            trainer_world_size,
+            inference_world_size,
+            tensors,
+            aliases,
+            receive_buffer_bytes,
+            inference_replica_count=inference_replica_count,
         )
 
     def _stage(self, staging: torch.Tensor, target: torch.Tensor, group_id: int):

@@ -60,7 +60,11 @@ class GeneratorLoader:
                     continue
                 plans = persistent if copy.is_persistent else regular
                 buffer = self.buffers[copy.source_name]
-                start = worker.m2n_rank * buffer.numel() if geometry.receive_shards.get(copy.source_name) == 0 else 0
+                start = (
+                    geometry.replica_rank(worker.m2n_rank) * buffer.numel()
+                    if geometry.receive_shards.get(copy.source_name) == 0
+                    else 0
+                )
                 plans[id(copy.destination_module)].append(
                     TensorCopyPlan(copy, replay_source(buffer, source, start), source.replay_ops)
                 )
@@ -133,7 +137,7 @@ class GeneratorLoader:
 
 
 class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
-    _m2n_config: tuple[str, int, int, int, int, str, str] | None = None
+    _m2n_config: tuple[str, int, int, int, int, str, str, int] | None = None
 
     def liveness_probe(self) -> None:
         return None
@@ -148,23 +152,39 @@ class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
         session_id: str = "default",
         *,
         control_dir: str,
+        inference_replica_count: int = 1,
     ) -> None:
         # One arena requires serial installation; the MX client otherwise defaults to two groups.
         os.environ.setdefault("MX_NCCL_REFIT_PIPELINE_DEPTH", "1")
         GeneratorLoader._require_serial_pipeline()
         if not Path(control_dir).is_absolute():
             raise ValueError("M2N control directory must be an absolute shared path")
-        config = (host, port, rank_offset, inference_world_size, timeout, session_id, control_dir)
+        config = (
+            host,
+            port,
+            rank_offset,
+            inference_world_size,
+            timeout,
+            session_id,
+            control_dir,
+            inference_replica_count,
+        )
         if self._m2n_config is not None:
             if self._m2n_config != config:
                 raise RuntimeError("Restart inference workers before changing M2N membership")
             return
         if self.parallel_config.pipeline_parallel_size != 1 or self.parallel_config.data_parallel_size != 1:
             raise ValueError("NCCL M2N inference supports tensor/expert parallelism without internal DP or PP")
+        width = self.parallel_config.tensor_parallel_size
+        if inference_replica_count < 1 or inference_world_size != inference_replica_count * width:
+            raise ValueError("M2N inference worker count must equal replica count times tensor parallel size")
+        if rank_offset % width or not 0 <= self.rank < width:
+            raise ValueError("M2N inference ranks must follow contiguous tensor-parallel replicas")
         self.m2n_rank = rank_offset + self.rank
         if not 0 <= self.m2n_rank < inference_world_size:
             raise ValueError("M2N inference rank is outside the configured worker pool")
         self.m2n_world_size = inference_world_size
+        self.m2n_replica_count = inference_replica_count
         self.m2n_server_url = f"{host}:{port}"
         self.m2n_session_id = session_id
         self.m2n_timeout = timeout
@@ -191,6 +211,8 @@ class M2NWeightUpdateWorker(ComposedWeightUpdateWorker, Worker):
                     geometry = bootstrap.source()
                     if geometry.inference_world_size != self.m2n_world_size:
                         raise ValueError("Trainer and inference worker counts disagree")
+                    if geometry.inference_replica_count != self.m2n_replica_count:
+                        raise ValueError("Trainer and inference replica counts disagree")
                     copies = self.trace_weight_loads(geometry.tensor_table())
                     sources = copy_sources(geometry, copies)
                     candidates = receive_candidates(geometry, copies, sources, self.m2n_rank)

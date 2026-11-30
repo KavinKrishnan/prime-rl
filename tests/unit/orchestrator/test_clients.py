@@ -89,6 +89,54 @@ def test_admin_plane_initializes_nccl():
     asyncio.run(admin_plane.aclose())
 
 
+@pytest.mark.parametrize("replicas", [1, 2, 4])
+def test_model_express_initialization_assigns_contiguous_replica_ranks(replicas):
+    from prime_rl.orchestrator.clients import init_model_express_broadcast
+
+    async def run():
+        import json
+
+        requests = {}
+
+        def handle(request):
+            requests[request.url.host] = json.loads(request.content)
+            return httpx.Response(200, json={})
+
+        admin = AdminPlane(ClientConfig())
+        await admin.aclose()
+        admin.clients = [
+            httpx.AsyncClient(base_url=f"http://replica-{index}", transport=httpx.MockTransport(handle))
+            for index in range(replicas)
+        ]
+        try:
+            await init_model_express_broadcast(
+                admin, "mx", 8001, 30, replicas * 4, "run", control_dir="/shared/run", inference_replica_count=replicas
+            )
+            assert requests == {
+                f"replica-{index}": {
+                    "host": "mx",
+                    "port": 8001,
+                    "timeout": 30,
+                    "session_id": "run",
+                    "rank_offset": index * 4,
+                    "inference_world_size": replicas * 4,
+                    "inference_replica_count": replicas,
+                    "control_dir": "/shared/run",
+                }
+                for index in range(replicas)
+            }
+            requests.clear()
+            with pytest.raises(ValueError, match="one admin server"):
+                await init_model_express_broadcast(
+                    admin, "mx", 8001, 30, replicas * 4, "run", inference_replica_count=replicas + 1
+                )
+            assert not requests
+        finally:
+            await admin.aclose()
+
+    asyncio.run(run())
+
+
 def test_pause_engines_pauses_prefill_before_decode():
     events = []
 

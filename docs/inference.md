@@ -56,9 +56,9 @@ We will now walk through the supported features and deployment shapes in detail,
 
 Set `weight_broadcast.type = "nccl_m2n"` to use ModelExpress's NCCL M2N transport.
 It shares NIXL's trainer-to-HF conversion graph and vLLM layerwise replay. The
-trainer publishes its actual DTensor geometry; M2N reconstructs each logical
-weight in a receive buffer, then the shared replay applies vLLM's TP slicing and
-fused-parameter loading.
+trainer publishes its actual DTensor geometry. Recorded vLLM reads determine
+whether a receiver can request a tensor shard or needs the complete tensor.
+Shared replay then applies the remaining transformations and fused-parameter loading.
 
 ```toml
 [weight_broadcast]
@@ -78,13 +78,29 @@ matching the pinned client revision. The **loaded** NCCL library must be at leas
 system NCCL even when a newer wheel is installed; set `LD_LIBRARY_PATH` before
 launching either side. ModelExpress validates the runtime before joining.
 
-The current adapter supports a single source partition, a one-dimensional FSDP
-mesh with uniform dim-0 shards, replicated tensors, and dense vLLM TP workers.
+The adapter supports a single source partition, supported FSDP/EP source layouts,
+replicated tensors, and vLLM TP/EP workers. Source and destination meshes must fit
+the M2N limit of two mesh dimensions.
 Weights travel in BF16, except tensors the model declares must remain FP32.
 Tied parameters have one canonical source and must also be tied in inference.
-Trainer DP replication, CP, PP, EP, inference internal DP/PP/EP, Dynamo, and SFT
-online evals are rejected. Cross-node operation and quantized models require
-separate qualification.
+Trainer DP replication, CP, PP, inference internal DP/PP, Dynamo, and SFT online
+evals are rejected. Quantized models require separate qualification.
+
+For independent rollout replicas, launch separate inference servers and set
+`inference_replica_count` in both the trainer and orchestrator weight-broadcast
+configs. Set `inference_world_size` to replica count times TP width. For example,
+two TP4 servers use `inference_replica_count = 2` and `inference_world_size = 8`;
+four TP4 servers use 4 and 16. Each server uses internal DP1/PP1, with one distinct
+admin URL per replica. Use standalone component configs for this placement;
+the automatic deployment launcher configures internal DP instead.
+
+All replicas join one synchronous update. Collective membership ranks span all
+servers, while tensor slice selection uses the rank within each replica. The
+destination mesh replicates across servers and shards within each server, so
+adding replicas does not increase the receive arena or tensor payload per GPU.
+A layout requiring two shard axes within a replica cannot add a third replica
+axis and is rejected. Multi-replica GPU correctness and performance require
+qualification on the selected model and topology.
 
 Receive staging uses one GPU byte arena sized for the largest logical transfer
 group. Different groups reuse that arena after installation; tensors within a
@@ -100,8 +116,9 @@ after the collective session releases its handle and communicators.
 
 The budget excludes native M2N workspace, vLLM reload temporaries, resident model
 weights and KV cache. Trainer staging still holds a local wire-format shard.
-Each receiver still receives complete logical tensors before applying TP slicing;
-the arena bounds residency, not transferred bytes.
+Tensors with proven leading or non-leading shard reads transfer only those
+regions. Other tensors use complete receives. The arena bounds residency;
+inspect the agreed receive geometry to determine transferred bytes.
 
 Set `MX_NCCL_REFIT_PROFILE=1` on both roles to collect update-stage diagnostics.
 For multiprocess runs, also set `MX_NCCL_REFIT_PROFILE_DIR` to a directory collected

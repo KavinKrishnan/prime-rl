@@ -526,11 +526,14 @@ async def init_model_express_broadcast(
     session_id: str,
     *,
     control_dir: str | None = None,
+    inference_replica_count: int | None = None,
 ) -> None:
     """Configure every vLLM worker for a ModelExpress weight transport."""
     admin_clients = admin_plane.clients
     if not admin_clients or inference_world_size % len(admin_clients):
         raise ValueError("Inference workers must divide evenly across admin servers")
+    if inference_replica_count is not None and inference_replica_count != len(admin_clients):
+        raise ValueError("M2N requires one admin server for each configured inference replica")
     workers_per_server = inference_world_size // len(admin_clients)
 
     async def initialize(admin_client: AsyncClient, rank_offset: int) -> None:
@@ -546,6 +549,7 @@ async def init_model_express_broadcast(
                 "timeout": timeout,
                 "session_id": session_id,
                 **({"control_dir": control_dir} if control_dir is not None else {}),
+                **({"inference_replica_count": inference_replica_count} if inference_replica_count is not None else {}),
             },
         )
 

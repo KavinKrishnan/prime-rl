@@ -120,7 +120,7 @@ async def init_broadcaster(request: Request):
     rank_offset = data.get("rank_offset")
     inference_world_size = data.get("inference_world_size")
     session_id = data.get("session_id", "default")
-    kwargs = {"control_dir": data["control_dir"]} if "control_dir" in data else {}
+    kwargs = {key: data[key] for key in ("control_dir", "inference_replica_count") if key in data}
     await engine_client(request).collective_rpc(
         "init_broadcaster",
         args=(host, port, rank_offset, inference_world_size, timeout, session_id),
