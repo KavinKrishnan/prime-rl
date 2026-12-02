@@ -101,7 +101,7 @@ def test_geometry_and_staging_preserve_precision_and_source_values():
         "counter": torch.tensor(9),
     }
     publisher = TrainerPublisher(
-        state,
+        {name: value.clone() for name, value in state.items()},
         trainer_world_size=2,
         inference_world_size=3,
         rank=0,
@@ -115,12 +115,16 @@ def test_geometry_and_staging_preserve_precision_and_source_values():
     assert plan.bulk[0].dst_mesh.ranks() == [2, 3, 4]
     assert geometry.groups() == [["layers.0.weight"], ["layers.1.weight"], ["norm.weight"]]
     specs = publisher.local_params()
+    staging_addresses = {name: spec.enter().buf.data_ptr() for name, spec in specs.items()}
     publisher.profile = UpdateProfile(session_id="test", worker_id="trainer:0", role="trainer", rank=0, version="0")
     for version in range(3):
         state["layers.0.weight"].add_(version)
+        publisher.refresh_source_tensors({name: value.clone() for name, value in state.items()}, rank=0)
         for name, spec in specs.items():
             value = spec.enter().buf
             dtype = torch.float32 if name == "norm.weight" else torch.bfloat16
+            assert value.data_ptr() == staging_addresses[name]
+            assert publisher.local_params()[name] is spec
             assert value.dtype == dtype
             torch.testing.assert_close(value, state[name].to(dtype), rtol=0, atol=0)
             assert value.data_ptr() != state[name].data_ptr()
@@ -493,3 +497,59 @@ def test_bootstrap_worker_ids_match_metadata_api_contract(role, rank):
         assert re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", peer.worker_id)
         assert peer.rank == rank
         assert peer.role == role
+
+
+def test_nixl_refreshes_snapshot_sources_without_replacing_staging():
+    from types import SimpleNamespace
+
+    from prime_rl.transports.weights.nixl.nixl import NIXLWeightSender
+
+    model = torch.nn.Linear(4, 2, bias=False)
+    model.keep_in_fp32_for_weight_transfer = lambda _: False
+
+    def snapshot_hook(module, state_dict, prefix, local_metadata):
+        for name, value in list(state_dict.items()):
+            state_dict[name] = value.clone()
+
+    model.register_state_dict_post_hook(snapshot_hook)
+    sender = object.__new__(NIXLWeightSender)
+    sender.world = SimpleNamespace(is_master=True)
+    sender.parallel_dims = SimpleNamespace(dp_replicate_enabled=False)
+    initial = model.state_dict()
+    groups = sender.build_transfer_group_index(initial)
+    sender.transfer_group_names = groups.group_names
+    sender.staged_shards = sender.collect_local_tensor_shards(initial, groups, model.keep_in_fp32_for_weight_transfer)
+    shard = sender.staged_shards[0]
+    arena = torch.empty(shard.source_tensor.numel(), dtype=shard.wire_dtype)
+    shard.assign_staging_tensor(arena, 0)
+    address = shard.staging_tensor.data_ptr()
+    with torch.no_grad():
+        model.weight.add_(1)
+    assert not torch.equal(shard.source_tensor, model.weight)
+    sender.refresh_source_tensors(model)
+    shard.copy_to_staging()
+    assert sender.staged_shards[0] is shard
+    assert shard.staging_tensor.data_ptr() == address
+    torch.testing.assert_close(shard.staging_tensor, model.weight.to(shard.wire_dtype), rtol=0, atol=0)
+    model.register_parameter("extra", torch.nn.Parameter(torch.ones(1)))
+    with pytest.raises(ValueError, match="geometry changed"):
+        sender.refresh_source_tensors(model)
+
+
+@pytest.mark.parametrize("change", ["missing", "shape", "dtype"])
+def test_m2n_source_refresh_rejects_changed_geometry_without_rebinding(change):
+    state = {"weight": torch.ones(4, 4)}
+    publisher = TrainerPublisher(
+        state, trainer_world_size=1, inference_world_size=1, rank=0, keep_in_fp32=lambda _: False
+    )
+    before = publisher.local_params()["weight"].base
+    replacement = {"weight": torch.zeros(4, 4)}
+    if change == "missing":
+        replacement.clear()
+    elif change == "shape":
+        replacement["weight"] = torch.zeros(2, 8)
+    else:
+        replacement["weight"] = replacement["weight"].to(torch.float64)
+    with pytest.raises(ValueError, match="source .*changed"):
+        publisher.refresh_source_tensors(replacement, rank=0)
+    assert publisher.local_params()["weight"].base is before
