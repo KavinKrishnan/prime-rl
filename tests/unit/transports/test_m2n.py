@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import torch
 from pydantic import TypeAdapter, ValidationError
@@ -480,3 +482,14 @@ def test_nonleading_shard_requires_all_reads_and_ranks_to_agree():
         bad = TransferGeometry(2, 2, [tensor], receive_shards={"weight": axis})
         with pytest.raises(ValueError, match="Invalid M2N receiver shard axis"):
             bad.plan()
+
+
+@pytest.mark.parametrize("role,rank", [("trainer", 0), ("inference", 3)])
+def test_bootstrap_worker_ids_match_metadata_api_contract(role, rank):
+    from prime_rl.transports.weights.m2n.bootstrap import M2NBootstrap
+
+    bootstrap = M2NBootstrap("localhost:8001", "test-session", role, rank, 30)
+    for peer in (bootstrap.sources, bootstrap.plans):
+        assert re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", peer.worker_id)
+        assert peer.rank == rank
+        assert peer.role == role

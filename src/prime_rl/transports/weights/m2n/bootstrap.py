@@ -11,8 +11,8 @@ from prime_rl.transports.weights.nixl.model_express import ModelExpressSession, 
 class M2NBootstrap:
     def __init__(self, server_url: str, session_id: str, role: Role, rank: int, timeout: float):
         client = MxClient(server_url=server_url)
-        self.sources = ModelExpressSession(client, role, rank, f"m2n:{session_id}", f"{role}:{rank}")
-        self.plans = ModelExpressSession(client, role, rank, f"m2n:{session_id}:plan", f"{role}:{rank}")
+        self.sources = ModelExpressSession(client, role, rank, f"m2n:{session_id}", f"{role}-{rank}")
+        self.plans = ModelExpressSession(client, role, rank, f"m2n:{session_id}:plan", f"{role}-{rank}")
         self.timeout = timeout
 
     def publish_source(self, geometry: TransferGeometry) -> None:
