@@ -37,6 +37,7 @@ def setup_weight_sender(
         return NIXLWeightSender(output_dir, config, parallel_dims)
     elif config.type == "nccl_m2n":
         from prime_rl.transports.weights.m2n.transport import M2NWeightSender
+
         return M2NWeightSender(output_dir, config, parallel_dims)
     else:
         raise ValueError(f"Invalid weight broadcast type: {config.type}")
@@ -62,6 +63,7 @@ def setup_weight_receiver(
         return NIXLWeightReceiver(broadcast_dir, config, admin_plane, model_name)
     elif config.type == "nccl_m2n":
         from prime_rl.transports.weights.m2n.transport import M2NWeightReceiver
+
         return M2NWeightReceiver(broadcast_dir, config, admin_plane, model_name)
     else:
         raise ValueError(f"Invalid weight broadcast type: {config.type}")
