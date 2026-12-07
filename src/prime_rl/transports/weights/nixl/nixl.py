@@ -359,6 +359,30 @@ class NIXLWeightSender(WeightSender):
             )
         self.initialized = True
 
+    def refresh_source_tensors(self, model: nn.Module) -> None:
+        # Packed DTensor state-dict entries may be redistributed copies, not live views.
+        state_dict = model.state_dict()
+        groups = self.build_transfer_group_index(state_dict)
+        model = cast(PreTrainedModelPrimeRL, model)
+        current = (
+            self.collect_local_tensor_shards(state_dict, groups, model.keep_in_fp32_for_weight_transfer)
+            if self.is_serving_rank
+            else []
+        )
+        if groups.group_names != self.transfer_group_names or len(current) != len(self.staged_shards):
+            raise ValueError("NIXL source geometry changed after initialization")
+        for previous, fresh in zip(self.staged_shards, current, strict=True):
+            if any(
+                getattr(previous, field) != getattr(fresh, field)
+                for field in ("name", "global_shape", "group_index", "tensor_offset", "wire_dtype")
+            ) or any(
+                getattr(previous.source_tensor, field) != getattr(fresh.source_tensor, field)
+                for field in ("shape", "dtype", "device")
+            ):
+                raise ValueError(f"NIXL source geometry changed for {previous.name}")
+        for previous, fresh in zip(self.staged_shards, current, strict=True):
+            previous.source_tensor = fresh.source_tensor
+
     def finish_transfer_group(self, group_index: int) -> None:
         if not self.is_serving_rank:
             return
@@ -372,7 +396,10 @@ class NIXLWeightSender(WeightSender):
 
     @torch.no_grad()
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
-        self.initialize_transfer(model)
+        if self.initialized:
+            self.refresh_source_tensors(model)
+        else:
+            self.initialize_transfer(model)
         start = time.perf_counter()
 
         startup = self.broadcast_count == 0

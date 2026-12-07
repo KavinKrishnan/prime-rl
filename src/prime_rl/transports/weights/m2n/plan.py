@@ -231,6 +231,32 @@ class TrainerPublisher:
     def capture(self) -> ReshardPlan:
         return self.geometry.plan()
 
+    def refresh_source_tensors(self, state_dict: dict[str, torch.Tensor], rank: int) -> None:
+        names = {
+            name
+            for name, value in state_dict.items()
+            if value.is_floating_point() and name not in self.geometry.aliases
+        }
+        if names != set(self._specs):
+            raise ValueError("M2N source tensor inventory changed after initialization")
+        current = {}
+        for tensor in self.geometry.tensors:
+            value = state_dict[tensor.name]
+            local, layout = local_tensor(value, self.geometry.trainer_world_size, rank)
+            previous = self._specs[tensor.name].base
+            if (
+                tuple(value.shape) != tensor.shape
+                or layout != tensor.source
+                or local.shape != previous.shape
+                or local.dtype != previous.dtype
+                or local.device != previous.device
+            ):
+                raise ValueError(f"M2N source geometry changed for {tensor.name}")
+            current[tensor.name] = local
+        # Keep the spec objects and their registered staging buffers stable.
+        for name, local in current.items():
+            self._specs[name].base = local
+
     def parameter_names(self) -> list[str]:
         return [t.name for t in self.geometry.tensors]
 

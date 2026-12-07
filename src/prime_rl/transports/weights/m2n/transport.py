@@ -66,6 +66,10 @@ class M2NWeightSender(WeightSender):
                 device=torch.device("cuda", torch.cuda.current_device()),
                 timeout=self.config.timeout,
             )
+        else:
+            if parameter_aliases(model) != self.session.engine.geometry.aliases:
+                raise ValueError("M2N source aliases changed after initialization")
+            self.session.engine.refresh_source_tensors(model.state_dict(), self.world.rank)
         version, operation = self.session.start(step, operation_path=step_dir / OPERATION_FILE)
         try:
             for group in range(len(self.session.groups)):
